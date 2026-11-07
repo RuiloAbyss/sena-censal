@@ -6,70 +6,226 @@ import GeoHeader, { AlcanceGeo } from "./components/GeoHeader";
 import CpvModule from "./components/CpvModule";
 import SaicModule from "./components/SaicModule";
 import QueueHud from "./components/QueueHud";
-import { EntidadGeo, CatalogoGeoItem, DestinoGeo, MetadatosCPV, MetadatosSAIC, EstadoHUD, RangoEdadMeta } from "./types";
+import { DestinoGeo, EntidadGeo, EstadoHUD, MunicipioGeo } from "./types";
 
 export default function App() {
   const [vistaActiva, setVistaActiva] = useState<VistaMenu>("DESCARGAR");
-  const [fuenteActiva, setFuenteActiva] = useState<"CPV"|"SAIC">("CPV");
-  const [tokenInegi, setTokenInegi] = useState("DEMO");
-  const [alcance, setAlcance] = useState<AlcanceGeo>("MUNICIPAL");
+  const [fuenteActiva, setFuenteActiva] = useState<"CPV" | "SAIC">("CPV");
+  const [tokenInegi, setTokenInegi] = useState("");
+
+  // --- ESTADO LEÍDO EXCLUSIVAMENTE DE LAS TABLAS SQLITE `cat_entidades` y `cat_municipios` ---
   const [entidades, setEntidades] = useState<EntidadGeo[]>([]);
   const [cveEntActual, setCveEntActual] = useState("");
-  const [municipios, setMunicipios] = useState<CatalogoGeoItem[]>([]);
+  const [municipios, setMunicipios] = useState<MunicipioGeo[]>([]);
+  const [alcance, setAlcance] = useState<AlcanceGeo>("MUNICIPAL");
   const [todosLosMunicipios, setTodosLosMunicipios] = useState(true);
   const [municipiosSeleccionados, setMunicipiosSeleccionados] = useState<string[]>([]);
-  const [metaCpv, setMetaCpv] = useState<MetadatosCPV | null>(null);
-  const [periodosCpv, setPeriodosCpv] = useState<number[]>([]);
-  const [rangosCpv, setRangosCpv] = useState<string[]>([]);
-  const [metaSaic, setMetaSaic] = useState<MetadatosSAIC | null>(null);
-  const [periodosSaic, setPeriodosSaic] = useState<number[]>([]);
-  const [actividadesSaic, setActividadesSaic] = useState<Record<string, any>>({ "311": { codigo: "311", descripcion: "Ind", nivel: 3 } });
+
+  // --- ESTADO HUD ---
   const [hudAbierto, setHudAbierto] = useState(true);
-  const [estadoHud, setEstadoHud] = useState<EstadoHUD>({ tareas: [], resumen_bd: { total_cpv: 0, total_saic: 0, confidenciales_saic: 0, municipios_indexados: 0, catalogo_geo_total: 0 } });
+  const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
+    tareas: [],
+    resumen_bd: {
+      entidades_guardadas: 0,
+      municipios_guardados: 0,
+      registros_cpv: 0,
+      registros_saic: 0,
+      confidenciales_saic: 0,
+    },
+  });
+
+  async function cargarEntidadesDesdeSQLite() {
+    try {
+      const lista = await invoke<EntidadGeo[]>("obtener_entidades_locales");
+      setEntidades(lista);
+      if (lista.length > 0 && !cveEntActual) {
+        setCveEntActual(lista[0].cve_ent);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }
 
   useEffect(() => {
-    invoke<EntidadGeo[]>("sincronizar_entidades_geo").then(e => { setEntidades(e); if(e.length>0) setCveEntActual(e[0].cve_ent); }).catch(console.error);
-    invoke<MetadatosCPV>("cargar_metadatos_cpv", { token: "DEMO" }).then(m => { setMetaCpv(m); setPeriodosCpv(m.periodos_censales); }).catch(console.error);
-    invoke<MetadatosSAIC>("cargar_metadatos_saic", { token: "DEMO" }).then(m => { setMetaSaic(m); setPeriodosSaic(m.periodos_censales); }).catch(console.error);
+    cargarEntidadesDesdeSQLite();
     invoke<EstadoHUD>("obtener_estado_hud").then(setEstadoHud).catch(console.error);
-    const u = listen<EstadoHUD>("hud:queue_update", e => setEstadoHud(e.payload));
-    return () => { u.then(f => f()); };
+
+    const unlistenHud = listen<EstadoHUD>("hud:queue_update", (e) => {
+      setEstadoHud(e.payload);
+    });
+
+    const unlistenGeo = listen("geo:catalog_ready", () => {
+      cargarEntidadesDesdeSQLite();
+    });
+
+    return () => {
+      unlistenHud.then((f) => f());
+      unlistenGeo.then((f) => f());
+    };
   }, []);
 
+  // Leer los municipios desde la tabla `cat_municipios` cada vez que se selecciona una entidad
   useEffect(() => {
-    if(!cveEntActual) return;
-    invoke<CatalogoGeoItem[]>("cargar_municipios_geo", { cveEnt: cveEntActual }).then(m => { setMunicipios(m); if(m.length>0) setMunicipiosSeleccionados([m[0].cve_mun]); }).catch(console.error);
+    if (!cveEntActual) return;
+    invoke<MunicipioGeo[]>("obtener_municipios_locales", { cveEnt: cveEntActual })
+      .then((lista) => {
+        setMunicipios(lista);
+        if (lista.length > 0) {
+          setMunicipiosSeleccionados([lista[0].cvegeo]);
+        }
+      })
+      .catch(console.error);
   }, [cveEntActual]);
 
+  async function handleDescargarCatalogoGeoInegi() {
+    setHudAbierto(true);
+    await invoke("sincronizar_catalogo_geo_inegi");
+  }
+
+  // Construye las claves geoestadísticas reales ("00", "18", "18017") a partir de la tabla SQLite
   const destinosResueltos: DestinoGeo[] = useMemo(() => {
-    if (alcance === "NACIONAL_UNICO") return [{ cve_ent: "00", cve_mun: "000", nombre_geo: "Nacional" }];
-    if (alcance === "TODOS_ESTADOS") return entidades.map(e => ({ cve_ent: e.cve_ent, cve_mun: "000", nombre_geo: e.nombre }));
-    if (alcance === "ESTATAL") return [{ cve_ent: cveEntActual, cve_mun: "000", nombre_geo: cveEntActual }];
-    const lm = todosLosMunicipios ? municipios : municipios.filter(m => municipiosSeleccionados.includes(m.cve_mun));
-    return lm.map(m => ({ cve_ent: m.cve_ent, cve_mun: m.cve_mun, nombre_geo: m.nombre }));
+    if (alcance === "NACIONAL_UNICO") {
+      return [{ cvegeo: "00", cve_ent: "00", cve_mun: "000", nomgeo: "Estados Unidos Mexicanos (00)" }];
+    }
+    if (alcance === "TODOS_ESTADOS") {
+      return entidades.map((e) => ({
+        cvegeo: e.cve_ent,
+        cve_ent: e.cve_ent,
+        cve_mun: "000",
+        nomgeo: e.nomgeo,
+      }));
+    }
+    const entObj = entidades.find((e) => e.cve_ent === cveEntActual);
+    if (alcance === "ESTATAL") {
+      return entObj
+        ? [{ cvegeo: entObj.cve_ent, cve_ent: entObj.cve_ent, cve_mun: "000", nomgeo: entObj.nomgeo }]
+        : [];
+    }
+    const muns = todosLosMunicipios
+      ? municipios
+      : municipios.filter((m) => municipiosSeleccionados.includes(m.cvegeo));
+
+    return muns.map((m) => ({
+      cvegeo: m.cvegeo,
+      cve_ent: m.cve_ent,
+      cve_mun: m.cve_mun,
+      nomgeo: m.nomgeo,
+    }));
   }, [alcance, entidades, cveEntActual, municipios, todosLosMunicipios, municipiosSeleccionados]);
 
+  const catalogoGeoVacio = entidades.length === 0;
+
   return (
-    <div className="flex h-screen w-screen bg-[#070A10] overflow-hidden font-sans">
-      <Sidebar vistaActiva={vistaActiva} setVistaActiva={setVistaActiva} resumenBd={estadoHud.resumen_bd} />
-      <main className="flex-1 flex flex-col h-full relative">
-        <GeoHeader alcance={alcance} setAlcance={setAlcance} entidades={entidades} cveEntActual={cveEntActual} setCveEntActual={setCveEntActual} municipios={municipios} todosLosMunicipios={todosLosMunicipios} setTodosLosMunicipios={setTodosLosMunicipios} municipiosSeleccionados={municipiosSeleccionados} setMunicipiosSeleccionados={setMunicipiosSeleccionados} tokenInegi={tokenInegi} setTokenInegi={setTokenInegi} destinosResueltos={destinosResueltos} />
-        <div className="flex-1 p-6 pb-40 overflow-y-auto">
-          {vistaActiva === "DESCARGAR" ? (
-            <div className="space-y-4">
-              <div className="flex gap-2">
-                <button onClick={() => setFuenteActiva("CPV")} className={`px-4 py-2 rounded text-xs ${fuenteActiva === "CPV" ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-400"}`}>CPV</button>
-                <button onClick={() => setFuenteActiva("SAIC")} className={`px-4 py-2 rounded text-xs ${fuenteActiva === "SAIC" ? "bg-emerald-600 text-white" : "bg-slate-800 text-slate-400"}`}>SAIC</button>
+    <div className="flex h-screen w-screen bg-[#070A10] text-slate-100 overflow-hidden font-sans">
+      <Sidebar
+        vistaActiva={vistaActiva}
+        setVistaActiva={setVistaActiva}
+        resumenBd={estadoHud.resumen_bd}
+        onResincronizarGeo={handleDescargarCatalogoGeoInegi}
+      />
+
+      <main className="flex-1 flex flex-col h-full overflow-hidden relative">
+        {!catalogoGeoVacio && (
+          <GeoHeader
+            alcance={alcance}
+            setAlcance={setAlcance}
+            entidades={entidades}
+            cveEntActual={cveEntActual}
+            setCveEntActual={setCveEntActual}
+            municipios={municipios}
+            todosLosMunicipios={todosLosMunicipios}
+            setTodosLosMunicipios={setTodosLosMunicipios}
+            municipiosSeleccionados={municipiosSeleccionados}
+            setMunicipiosSeleccionados={setMunicipiosSeleccionados}
+            tokenInegi={tokenInegi}
+            setTokenInegi={setTokenInegi}
+            destinosResueltos={destinosResueltos}
+          />
+        )}
+
+        <div className="flex-1 overflow-y-auto p-6 pb-56">
+          {catalogoGeoVacio ? (
+            /* PANTALLA DE PRIMERA EJECUCIÓN: SINCRONIZACIÓN REAL DE ESTADOS Y MUNICIPIOS DEL INEGI */
+            <div className="max-w-2xl mx-auto mt-16 bg-[#111726] border border-slate-800 rounded-xl p-8 text-center space-y-5 shadow-2xl">
+              <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                Base de Datos Geográfica Vacía (Primera Ejecución)
+              </span>
+              <h2 className="text-xl font-bold text-white">
+                Inicialización del Marco Geoestadístico Nacional (INEGI)
+              </h2>
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Para operar sin presets estáticos, SENA-Censal necesita conectarse al{" "}
+                <strong className="text-white">
+                  Servicio Web del Catálogo Único de Claves Geoestadísticas del INEGI (wscatgeo v2)
+                </strong>{" "}
+                y descargar las 32 Entidades Federativas y la totalidad de los Municipios de México hacia las tablas propias{" "}
+                <code className="text-blue-400">cat_entidades</code> y{" "}
+                <code className="text-blue-400">cat_municipios</code> en SQLite.
+              </p>
+
+              <button
+                onClick={handleDescargarCatalogoGeoInegi}
+                className="px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg text-sm shadow-lg transition"
+              >
+                Descargar Catálogo Oficial de Estados y Municipios (INEGI)
+              </button>
+            </div>
+          ) : vistaActiva === "DESCARGAR" ? (
+            <div className="max-w-6xl mx-auto space-y-5">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white">
+                    Extracción Directa API de Indicadores INEGI → SQLite
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Catálogo cargado desde SQLite: {entidades.length} entidades y{" "}
+                    {estadoHud.resumen_bd.municipios_guardados.toLocaleString()} municipios disponibles.
+                  </p>
+                </div>
+
+                <div className="flex bg-[#111726] p-1 rounded-lg border border-slate-800">
+                  <button
+                    onClick={() => setFuenteActiva("CPV")}
+                    className={`px-4 py-1.5 rounded text-xs font-semibold transition ${
+                      fuenteActiva === "CPV"
+                        ? "bg-blue-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    1. Censo de Población (CPV - BISE)
+                  </button>
+                  <button
+                    onClick={() => setFuenteActiva("SAIC")}
+                    className={`px-4 py-1.5 rounded text-xs font-semibold transition ${
+                      fuenteActiva === "SAIC"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    2.Actividad Económica (SAIC / BIE-BISE)
+                  </button>
+                </div>
               </div>
+
               {fuenteActiva === "CPV" ? (
-                <CpvModule metadatos={metaCpv} periodosSeleccionados={periodosCpv} setPeriodosSeleccionados={setPeriodosCpv} rangosSeleccionados={rangosCpv} setRangosSeleccionados={setRangosCpv} destinos={destinosResueltos} onEncolarDescarga={(rangosMeta: RangoEdadMeta[]) => invoke("encolar_descarga_cpv", { solicitud: { destinos: destinosResueltos, periodos: periodosCpv, rangos_edad: rangosMeta, token: tokenInegi } })} />
+                <CpvModule tokenInegi={tokenInegi} destinos={destinosResueltos} />
               ) : (
-                <SaicModule metadatos={metaSaic} periodosSeleccionados={periodosSaic} setPeriodosSeleccionados={setPeriodosSaic} actividadesSeleccionadas={actividadesSaic} setActividadesSeleccionadas={setActividadesSaic} destinos={destinosResueltos} onEncolarDescarga={() => invoke("encolar_descarga_saic", { solicitud: { destinos: destinosResueltos, periodos: periodosSaic, actividades: Object.values(actividadesSaic), token: tokenInegi } })} />
+                <SaicModule tokenInegi={tokenInegi} destinos={destinosResueltos} />
               )}
             </div>
-          ) : (<div className="text-white text-center mt-10">Módulo en construcción</div>)}
+          ) : (
+            <div className="max-w-xl mx-auto mt-16 bg-[#111726] border border-slate-800 rounded-xl p-8 text-center">
+              <h3 className="text-sm font-bold text-white">Módulo {vistaActiva} (Pendiente)</h3>
+            </div>
+          )}
         </div>
-        <QueueHud abierto={hudAbierto} setAbierto={setHudAbierto} tareas={estadoHud.tareas} onLimpiarCompletadas={() => invoke("limpiar_colas_completadas")} />
+
+        <QueueHud
+          abierto={hudAbierto}
+          setAbierto={setHudAbierto}
+          tareas={estadoHud.tareas}
+          onLimpiarCompletadas={() => invoke("limpiar_colas_completadas")}
+        />
       </main>
     </div>
   );

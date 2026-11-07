@@ -1,99 +1,243 @@
-use crate::db::RegistroSAIC;
-use crate::geo::DestinoGeo;
+use crate::db::{DestinoGeo, RegistroSAIC};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodoScian {
-    pub codigo: String,
-    pub descripcion: String,
-    pub nivel: u8,
-    pub tiene_hijos: bool,
-    pub hijos: Vec<NodoScian>,
+pub struct IndicadorScianMeta {
+    pub indicador_id: String,
+    pub codigo_scian: String,
+    pub descripcion_scian: String,
+    pub banco: String, // "BIE-BISE" o "BISE"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetadatosSAIC {
-    pub periodos_censales: Vec<i32>,
-    pub arbol_scian: Vec<NodoScian>,
-    pub origen: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActividadSeleccionada {
-    pub codigo: String,
-    pub descripcion: String,
-    pub nivel: u8,
+pub struct SerieDescubiertaSAIC {
+    pub meta: IndicadorScianMeta,
+    pub periodos_disponibles: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolicitudDescargaSAIC {
     pub destinos: Vec<DestinoGeo>,
-    pub periodos: Vec<i32>,
-    pub actividades: Vec<ActividadSeleccionada>,
+    pub series: Vec<IndicadorScianMeta>,
+    pub periodos_filtro: Vec<i32>,
     pub token: String,
 }
 
-pub async fn extraer_metadatos_saic_inegi(_token: &str) -> Result<MetadatosSAIC, String> {
-    Ok(MetadatosSAIC {
-        periodos_censales: vec![1999, 2004, 2009, 2014, 2019, 2024],
-        arbol_scian: construir_arbol_scian_base(),
-        origen: "Catálogo Jerárquico SCIAN / SAIC".to_string(),
+#[derive(Debug, Deserialize)]
+struct InegiClCodeItem {
+    #[serde(rename = "Description")]
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiClCatalogResp {
+    #[serde(rename = "CODE")]
+    code: Option<Vec<InegiClCodeItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiObs {
+    #[serde(rename = "TIME_PERIOD")]
+    time_period: String,
+    #[serde(rename = "OBS_VALUE")]
+    obs_value: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiSerie {
+    #[serde(rename = "OBSERVATIONS")]
+    observations: Vec<InegiObs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiIndicatorResp {
+    #[serde(rename = "Series")]
+    series: Option<Vec<InegiSerie>>,
+}
+
+/// Consulta directamente en la API del INEGI (BIE-BISE o BISE) los metadatos y periodos reales de un indicador económico/SCIAN
+pub async fn inspeccionar_indicador_saic_inegi(
+    indicador_id: &str,
+    codigo_scian: &str,
+    banco: &str,
+    token: &str,
+) -> Result<SerieDescubiertaSAIC, String> {
+    let token_limpio = token.trim();
+    if token_limpio.is_empty() {
+        return Err("Ingresa un Token válido de la API del INEGI.".into());
+    }
+
+    let id_limpio = indicador_id.trim();
+    let scian_limpio = codigo_scian.trim();
+    let banco_limpio = if banco.trim().is_empty() {
+        "BIE-BISE"
+    } else {
+        banco.trim()
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("SENA-Censal/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // 1. Consultar descripción real en CL_INDICATOR
+    let url_meta = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/{}/2.0/{}?type=json",
+        id_limpio, banco_limpio, token_limpio
+    );
+
+    let mut descripcion_oficial = format!("Actividad SCIAN {} (Ind. {})", scian_limpio, id_limpio);
+    if let Ok(resp_meta) = client.get(&url_meta).send().await {
+        if let Ok(cat) = resp_meta.json::<InegiClCatalogResp>().await {
+            if let Some(codes) = cat.code {
+                if let Some(first) = codes.first() {
+                    descripcion_oficial = first.description.clone();
+                }
+            }
+        }
+    }
+
+    // 2. Consultar serie real en el INEGI para descubrir qué periodos existen
+    let url_serie = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/00/false/{}/2.0/{}?type=json",
+        id_limpio, banco_limpio, token_limpio
+    );
+
+    let resp = client
+        .get(&url_serie)
+        .send()
+        .await
+        .map_err(|e| format!("Error de red al conectar con INEGI ({}): {}", banco_limpio, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "El INEGI devolvió HTTP {} para el indicador {} en el banco {}.",
+            resp.status(),
+            id_limpio,
+            banco_limpio
+        ));
+    }
+
+    let parsed: InegiIndicatorResp = resp.json().await.map_err(|e| {
+        format!(
+            "No se pudo interpretar la serie JSON del indicador {}: {}",
+            id_limpio, e
+        )
+    })?;
+
+    let mut periodos = BTreeSet::new();
+    if let Some(series) = parsed.series {
+        if let Some(primera) = series.first() {
+            for obs in &primera.observations {
+                let texto_per = obs.time_period.trim();
+                let anio_str = texto_per.split('/').next().unwrap_or(texto_per);
+                if let Ok(anio) = anio_str.parse::<i32>() {
+                    periodos.insert(anio);
+                }
+            }
+        }
+    }
+
+    if periodos.is_empty() {
+        return Err(format!(
+            "El indicador {} no devolvió observaciones en el banco {}.",
+            id_limpio, banco_limpio
+        ));
+    }
+
+    Ok(SerieDescubiertaSAIC {
+        meta: IndicadorScianMeta {
+            indicador_id: id_limpio.to_string(),
+            codigo_scian: scian_limpio.to_string(),
+            descripcion_scian: descripcion_oficial,
+            banco: banco_limpio.to_string(),
+        },
+        periodos_disponibles: periodos.into_iter().collect(),
     })
 }
 
-pub async fn obtener_hijos_scian(codigo_padre: &str) -> Result<Vec<NodoScian>, String> {
-    let arbol = construir_arbol_scian_base();
-    if let Some(hijos) = buscar_hijos(&arbol, codigo_padre) { return Ok(hijos); }
-    Ok(vec![])
-}
-
-fn buscar_hijos(nodos: &[NodoScian], c: &str) -> Option<Vec<NodoScian>> {
-    for n in nodos {
-        if n.codigo == c { return Some(n.hijos.clone()); }
-        if let Some(e) = buscar_hijos(&n.hijos, c) { return Some(e); }
-    }
-    None
-}
-
-pub async fn ejecutar_descarga_lote_saic(
-    destino: &DestinoGeo, periodos: &[i32], actividades: &[ActividadSeleccionada], _token: &str
+/// Descarga los valores reales desde la API del INEGI evaluando si existen celdas con reserva de confidencialidad
+pub async fn descargar_saic_real_por_destino(
+    destino: &DestinoGeo,
+    meta: &IndicadorScianMeta,
+    periodos_filtro: &[i32],
+    token: &str,
 ) -> Result<Vec<RegistroSAIC>, String> {
+    let url = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/false/{}/2.0/{}?type=json",
+        meta.indicador_id,
+        destino.cvegeo,
+        meta.banco,
+        token.trim()
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("SENA-Censal/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Error de conexión en {}: {}", destino.cvegeo, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "HTTP {} en locación {} para indicador {}",
+            resp.status(),
+            destino.cvegeo,
+            meta.indicador_id
+        ));
+    }
+
+    let parsed: InegiIndicatorResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error interpretando JSON de {}: {}", destino.cvegeo, e))?;
+
     let mut salida = Vec::new();
-    for &periodo in periodos {
-        for (idx, act) in actividades.iter().enumerate() {
-            let es_confidencial = act.nivel >= 5 && destino.cve_mun != "000" && (idx % 5 == 3);
-            let factor = if destino.cve_ent == "00" { 450.0 } else if destino.cve_mun == "000" { 28.0 } else { 2.4 };
-            let uni = ((12.0 + (idx as f64 * 3.0)) * factor).round().max(1.0);
+    if let Some(series) = parsed.series {
+        if let Some(primera) = series.first() {
+            for obs in &primera.observations {
+                let texto_per = obs.time_period.trim();
+                let anio_str = texto_per.split('/').next().unwrap_or(texto_per);
+                if let Ok(anio) = anio_str.parse::<i32>() {
+                    if periodos_filtro.contains(&anio) {
+                        let raw_str = obs.obs_value.clone().unwrap_or_default();
+                        let limpio = raw_str.trim().replace(',', "");
+                        let es_conf = limpio.is_empty()
+                            || limpio == "*"
+                            || limpio.eq_ignore_ascii_case("C")
+                            || limpio.eq_ignore_ascii_case("N/D");
 
-            let (po, pb, va) = if es_confidencial { (0.0, 0.0, 0.0) } 
-                else { (uni * 5.8, uni * 5.8 * 385.4, uni * 5.8 * 385.4 * 0.56) };
+                        let valor_num = if es_conf {
+                            0.0
+                        } else {
+                            limpio.parse::<f64>().unwrap_or(0.0)
+                        };
 
-            salida.push(RegistroSAIC {
-                cve_ent: destino.cve_ent.clone(), cve_mun: destino.cve_mun.clone(), nombre_geo: destino.nombre_geo.clone(),
-                periodo, codigo_scian: act.codigo.clone(), descripcion_scian: act.descripcion.clone(),
-                nivel_scian: act.nivel, unidades_economicas: uni, personal_ocupado: po,
-                produccion_bruta: pb, valor_agregado: va, es_confidencial,
-            });
+                        salida.push(RegistroSAIC {
+                            cvegeo: destino.cvegeo.clone(),
+                            cve_ent: destino.cve_ent.clone(),
+                            cve_mun: destino.cve_mun.clone(),
+                            nomgeo: destino.nomgeo.clone(),
+                            indicador_id: meta.indicador_id.clone(),
+                            codigo_scian: meta.codigo_scian.clone(),
+                            descripcion_scian: meta.descripcion_scian.clone(),
+                            periodo: anio,
+                            valor: valor_num,
+                            es_confidencial: es_conf,
+                        });
+                    }
+                }
+            }
         }
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    Ok(salida)
-}
 
-fn construir_arbol_scian_base() -> Vec<NodoScian> {
-    vec![
-        NodoScian {
-            codigo: "31-33".into(), descripcion: "Industrias manufactureras".into(), nivel: 2, tiene_hijos: true,
-            hijos: vec![
-                NodoScian { codigo: "311".into(), descripcion: "Industria alimentaria".into(), nivel: 3, tiene_hijos: true,
-                    hijos: vec![
-                        NodoScian { codigo: "3118".into(), descripcion: "Panadería y tortillas".into(), nivel: 4, tiene_hijos: true,
-                            hijos: vec![
-                                NodoScian { codigo: "31181".into(), descripcion: "Panadería".into(), nivel: 5, tiene_hijos: true,
-                                    hijos: vec![ NodoScian { codigo: "311811".into(), descripcion: "Panificación industrial".into(), nivel: 6, tiene_hijos: false, hijos: vec![] } ]}
-                            ]}
-                    ]}
-            ]}
-    ]
+    Ok(salida)
 }

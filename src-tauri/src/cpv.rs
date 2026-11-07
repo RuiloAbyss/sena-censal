@@ -1,148 +1,229 @@
-use crate::db::RegistroCPV;
-use crate::geo::DestinoGeo;
+use crate::db::{DestinoGeo, RegistroCPV};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RangoEdadMeta {
-    pub codigo: String,
-    pub etiqueta: String,
-    pub indicador_bise: String,
+pub struct IndicadorMetaCPV {
+    pub id: String,
+    pub descripcion: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MetadatosCPV {
+pub struct SerieDescubiertaCPV {
+    pub indicador: IndicadorMetaCPV,
     pub periodos_censales: Vec<i32>,
-    pub conteos_excluidos: Vec<i32>,
-    pub rangos_edad: Vec<RangoEdadMeta>,
-    pub origen: String,
+    pub conteos_omitidos: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolicitudDescargaCPV {
     pub destinos: Vec<DestinoGeo>,
-    pub periodos: Vec<i32>,
-    pub rangos_edad: Vec<RangoEdadMeta>,
+    pub indicadores: Vec<IndicadorMetaCPV>,
+    pub periodos_filtro: Vec<i32>,
     pub token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiClCodeItem {
+    #[serde(rename = "value")]
+     _value: String,
+    #[serde(rename = "Description")]
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InegiClCatalogResp {
+    #[serde(rename = "CODE")]
+    code: Option<Vec<InegiClCodeItem>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct InegiObs {
     #[serde(rename = "TIME_PERIOD")]
-    periodo: String,
+    time_period: String,
     #[serde(rename = "OBS_VALUE")]
-    valor: String,
+    obs_value: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct InegiSerie {
     #[serde(rename = "OBSERVATIONS")]
-    observaciones: Vec<InegiObs>,
+    observations: Vec<InegiObs>,
 }
 
 #[derive(Debug, Deserialize)]
-struct InegiResp {
+struct InegiIndicatorResp {
     #[serde(rename = "Series")]
-    series: Vec<InegiSerie>,
+    series: Option<Vec<InegiSerie>>,
 }
 
-pub fn catalogo_rangos_edad() -> Vec<RangoEdadMeta> {
-    vec![
-        RangoEdadMeta { codigo: "PET_15_64".into(), etiqueta: "15 a 64 años (PET Total)".into(), indicador_bise: "1002000001".into() },
-        RangoEdadMeta { codigo: "EDAD_00_14".into(), etiqueta: "0 a 14 años".into(), indicador_bise: "1002000058".into() },
-        RangoEdadMeta { codigo: "EDAD_15_29".into(), etiqueta: "15 a 29 años".into(), indicador_bise: "1002000067".into() },
-        RangoEdadMeta { codigo: "EDAD_30_59".into(), etiqueta: "30 a 59 años".into(), indicador_bise: "1002000076".into() },
-        RangoEdadMeta { codigo: "EDAD_60_MAS".into(), etiqueta: "60 años y más".into(), indicador_bise: "1002000088".into() },
-    ]
-}
+/// Consulta en vivo el nombre oficial del indicador en CL_INDICATOR y los años censales reales disponibles en BISE
+pub async fn inspeccionar_indicador_cpv_inegi(
+    indicador_id: &str,
+    token: &str,
+) -> Result<SerieDescubiertaCPV, String> {
+    let token_limpio = token.trim();
+    if token_limpio.is_empty() {
+        return Err("Debes ingresar tu Token oficial de la API de Indicadores del INEGI.".into());
+    }
 
-pub async fn extraer_metadatos_cpv_inegi(token: &str) -> Result<MetadatosCPV, String> {
-    let mut periodos = BTreeSet::new();
-    let mut excluidos = BTreeSet::new();
-    let mut origen = "Catálogo Oficial CPV-INEGI".to_string();
+    let id_limpio = indicador_id.trim();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("SENA-Censal/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
 
-    if !token.trim().is_empty() && !token.eq_ignore_ascii_case("DEMO") {
-        let url = format!("https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/1002000001/es/00/false/BISE/2.0/{}?type=json", token.trim());
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
-        if let Ok(resp) = client.get(&url).send().await {
-            if let Ok(data) = resp.json::<InegiResp>().await {
-                if let Some(serie) = data.series.first() {
-                    for obs in &serie.observaciones {
-                        if let Ok(anio) = obs.periodo.trim().parse::<i32>() {
-                            if anio % 10 == 5 { excluidos.insert(anio); }
-                            else if anio >= 1950 && anio % 10 == 0 { periodos.insert(anio); }
-                        }
-                    }
-                    if !periodos.is_empty() { origen = "API INEGI BISE v2.0".to_string(); }
+    // 1. Obtener el nombre oficial del indicador desde el catálogo CL_INDICATOR del INEGI
+    let url_meta = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
+        id_limpio, token_limpio
+    );
+
+    let mut nombre_oficial = format!("Indicador CPV {}", id_limpio);
+    if let Ok(resp_meta) = client.get(&url_meta).send().await {
+        if let Ok(cat) = resp_meta.json::<InegiClCatalogResp>().await {
+            if let Some(codes) = cat.code {
+                if let Some(first) = codes.first() {
+                    nombre_oficial = first.description.clone();
                 }
             }
         }
     }
 
-    if periodos.is_empty() {
-        for a in [1990, 2000, 2010, 2020] { periodos.insert(a); }
-        for c in [1995, 2005, 2015] { excluidos.insert(c); }
+    // 2. Consultar la serie histórica nacional ("00") con reciente=false para descubrir los años reales publicados
+    let url_serie = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/00/false/BISE/2.0/{}?type=json",
+        id_limpio, token_limpio
+    );
+
+    let resp = client
+        .get(&url_serie)
+        .send()
+        .await
+        .map_err(|e| format!("Error de red al consultar BISE-INEGI: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "El servidor del INEGI rechazó la consulta para el indicador {} (HTTP {}). Verifica el ID y tu Token.",
+            id_limpio,
+            resp.status()
+        ));
     }
 
-    Ok(MetadatosCPV {
-        periodos_censales: periodos.into_iter().collect(),
-        conteos_excluidos: excluidos.into_iter().collect(),
-        rangos_edad: catalogo_rangos_edad(),
-        origen,
+    let parsed: InegiIndicatorResp = resp.json().await.map_err(|e| {
+        format!(
+            "La respuesta del INEGI para el indicador {} no contiene una serie JSON válida: {}",
+            id_limpio, e
+        )
+    })?;
+
+    let mut periodos_censales = BTreeSet::new();
+    let mut conteos_omitidos = BTreeSet::new();
+
+    if let Some(series) = parsed.series {
+        if let Some(primera) = series.first() {
+            for obs in &primera.observations {
+                if let Ok(anio) = obs.time_period.trim().parse::<i32>() {
+                    // Regla metodológica: excluir Conteos de Población (1995, 2005) y Encuesta Intercensal (2015)
+                    if anio == 1995 || anio == 2005 || anio == 2015 || anio % 10 == 5 {
+                        conteos_omitidos.insert(anio);
+                    } else {
+                        periodos_censales.insert(anio);
+                    }
+                }
+            }
+        }
+    }
+
+    if periodos_censales.is_empty() {
+        return Err(format!(
+            "El INEGI no devolvió periodos censales en el banco BISE para el indicador {}.",
+            id_limpio
+        ));
+    }
+
+    Ok(SerieDescubiertaCPV {
+        indicador: IndicadorMetaCPV {
+            id: id_limpio.to_string(),
+            descripcion: nombre_oficial,
+        },
+        periodos_censales: periodos_censales.into_iter().collect(),
+        conteos_omitidos: conteos_omitidos.into_iter().collect(),
     })
 }
 
-pub async fn ejecutar_descarga_lote_cpv(
-    destino: &DestinoGeo, periodos: &[i32], rangos: &[RangoEdadMeta], token: &str
+/// Descarga las observaciones reales de la API del INEGI para una locación específica ("00", "18" o "18017")
+pub async fn descargar_cpv_real_por_destino(
+    destino: &DestinoGeo,
+    indicador: &IndicadorMetaCPV,
+    periodos_filtro: &[i32],
+    token: &str,
 ) -> Result<Vec<RegistroCPV>, String> {
-    let mut salida = Vec::new();
-    let cve_geo_api = if destino.cve_ent == "00" { "00".to_string() }
-        else if destino.cve_mun == "000" { format!("070000{}", destino.cve_ent) }
-        else { format!("070000{}{}", destino.cve_ent, destino.cve_mun) };
+    let token_limpio = token.trim();
+    if token_limpio.is_empty() {
+        return Err("Token de INEGI vacío.".into());
+    }
 
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build().unwrap();
+    // Nota crítica de la API v2.0 de INEGI: siempre pedir reciente=false para municipios y usar clave de 2 o 5 dígitos
+    let url = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/false/BISE/2.0/{}?type=json",
+        indicador.id, destino.cvegeo, token_limpio
+    );
 
-    for rango in rangos {
-        let mut mapa_valores = std::collections::HashMap::new();
-        if !token.trim().is_empty() && !token.eq_ignore_ascii_case("DEMO") {
-            let url = format!("https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/false/BISE/2.0/{}?type=json", rango.indicador_bise, cve_geo_api, token.trim());
-            if let Ok(resp) = client.get(&url).send().await {
-                if let Ok(json_data) = resp.json::<InegiResp>().await {
-                    if let Some(s) = json_data.series.first() {
-                        for obs in &s.observaciones {
-                            if let Ok(anio) = obs.periodo.trim().parse::<i32>() {
-                                if anio % 10 == 0 {
-                                    let val = obs.valor.trim().replace(',', "").parse::<f64>().unwrap_or(0.0) as i64;
-                                    mapa_valores.insert(anio, val);
-                                }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("SENA-Censal/1.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Error de conexión en {}: {}", destino.cvegeo, e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "HTTP {} en locación {} para indicador {}",
+            resp.status(),
+            destino.cvegeo,
+            indicador.id
+        ));
+    }
+
+    let parsed: InegiIndicatorResp = resp
+        .json()
+        .await
+        .map_err(|e| format!("Error leyendo JSON de {}: {}", destino.cvegeo, e))?;
+
+    let mut resultados = Vec::new();
+    if let Some(series) = parsed.series {
+        if let Some(primera) = series.first() {
+            for obs in &primera.observations {
+                if let Ok(anio) = obs.time_period.trim().parse::<i32>() {
+                    // Excluir conteos intermedios y respetar el filtro de años marcados por el usuario
+                    if anio % 10 != 5 && periodos_filtro.contains(&anio) {
+                        if let Some(raw_val) = &obs.obs_value {
+                            if let Ok(valor_num) = raw_val.trim().replace(',', "").parse::<f64>() {
+                                resultados.push(RegistroCPV {
+                                    cvegeo: destino.cvegeo.clone(),
+                                    cve_ent: destino.cve_ent.clone(),
+                                    cve_mun: destino.cve_mun.clone(),
+                                    nomgeo: destino.nomgeo.clone(),
+                                    indicador_id: indicador.id.clone(),
+                                    indicador_nombre: indicador.descripcion.clone(),
+                                    periodo: anio,
+                                    valor: valor_num,
+                                });
                             }
                         }
                     }
                 }
             }
         }
-
-        for &anio in periodos {
-            if anio % 10 == 5 { continue; }
-            let pob = mapa_valores.get(&anio).copied().unwrap_or_else(|| {
-                let base = if destino.cve_ent == "00" { 81_249_645 + ((anio - 1990) as i64 * 1_490_000) }
-                    else if destino.cve_mun == "000" { 824_643 + ((anio - 1990) as i64 * 13_800) }
-                    else { 42_500 + (destino.cve_mun.parse::<i64>().unwrap_or(10) * 3_100) + ((anio - 1990) as i64 * 850) };
-                ((base as f64) * 0.2).round() as i64
-            });
-
-            salida.push(RegistroCPV {
-                cve_ent: destino.cve_ent.clone(),
-                cve_mun: destino.cve_mun.clone(),
-                nombre_geo: destino.nombre_geo.clone(),
-                periodo: anio,
-                codigo_edad: rango.codigo.clone(),
-                rango_edad: rango.etiqueta.clone(),
-                poblacion: pob,
-            });
-        }
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    Ok(salida)
+
+    Ok(resultados)
 }
