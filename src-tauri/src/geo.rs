@@ -62,7 +62,7 @@ pub async fn descargar_entidades_wscatgeo() -> Result<Vec<EntidadGeo>, String> {
         return Err(format!("INEGI respondió con código HTTP {}: {}", status, body_text));
     }
 
-    let parsed: Value = serde_json::from_str(&body_text).map_err(|e| {
+    let parsed: Value = serde_json::from_str(&body_text).map_err(|_e| {
         format!(
             "El servidor no devolvió JSON válido. Respuesta recibida: {}",
             if body_text.len() > 250 { &body_text[..250] } else { &body_text }
@@ -140,7 +140,7 @@ pub async fn descargar_municipios_por_estado_wscatgeo(
         return Err(format!("HTTP {} en municipios de {}: {}", status, cve_ent, body_text));
     }
 
-    let parsed: Value = serde_json::from_str(&body_text).map_err(|e| {
+    let parsed: Value = serde_json::from_str(&body_text).map_err(|_e| {
         format!(
             "JSON inválido para entidad {}. Contenido: {}",
             cve_ent,

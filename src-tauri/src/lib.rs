@@ -6,7 +6,7 @@ pub mod saic;
 
 use cpv::SolicitudDescargaCPV;
 use db::{
-    EntidadGeo, EstadoDescargas, MunicipioGeo, ParametrosConsultaAnalitica,
+    EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
     ResultadoConsultaAnalitica, ResumenBD,
 };
 use saic::SolicitudDescargaSAIC;
@@ -49,6 +49,7 @@ fn emitir_hud(app: &AppHandle, db_path: &PathBuf, tareas: &Arc<Mutex<Vec<TareaCo
     let resumen = db::obtener_resumen_bd(db_path).unwrap_or(ResumenBD {
         entidades_guardadas: 0,
         municipios_guardados: 0,
+        claves_scian_guardadas: 0,
         registros_cpv: 0,
         registros_saic: 0,
         confidenciales_saic: 0,
@@ -56,6 +57,7 @@ fn emitir_hud(app: &AppHandle, db_path: &PathBuf, tareas: &Arc<Mutex<Vec<TareaCo
     let descargas = db::obtener_estado_descargas_db(db_path).unwrap_or(EstadoDescargas {
         llaves_cpv: vec![],
         llaves_saic: vec![],
+        periodos_scian_sincronizados: vec![],
     });
     let _ = app.emit(
         "hud:queue_update",
@@ -91,6 +93,82 @@ fn obtener_municipios_locales(
     db::leer_municipios_por_entidad_db(&state.db_path, &cve_ent).map_err(|e| e.to_string())
 }
 
+/// Lee desde la tabla `cat_scian` de SQLite las claves económicas guardadas para ese periodo
+#[tauri::command]
+fn obtener_catalogo_scian_local(
+    periodo: i32,
+    state: State<'_, AppState>,
+) -> Result<Vec<ItemCatalogoScian>, String> {
+    db::leer_catalogo_scian_por_periodo_db(&state.db_path, periodo).map_err(|e| e.to_string())
+}
+
+/// Consulta a la API del INEGI todas las claves SCIAN del periodo solicitado y las guarda en la tabla `cat_scian`
+#[tauri::command]
+async fn sincronizar_catalogo_scian_periodo(
+    periodo: i32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ItemCatalogoScian>, String> {
+    let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tarea = TareaCola {
+        id,
+        fuente: "SAIC".into(),
+        titulo: format!("Catálogo de Claves SCIAN (Periodo Censal {})", periodo),
+        detalle_geo: "API INEGI → Tabla SQLite cat_scian".into(),
+        fase: "DESCARGANDO".into(),
+        progreso_descarga: 35,
+        progreso_insercion: 0,
+        registros_procesados: 0,
+        total_registros: 0,
+        mensaje: format!(
+            "Consultando API del INEGI para obtener las claves SCIAN del periodo {}...",
+            periodo
+        ),
+    };
+
+    state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
+    emitir_hud(&app, &state.db_path, &state.tareas);
+
+    match saic::descargar_catalogo_scian_api_por_periodo(periodo).await {
+        Ok(items) => {
+            let total = items.len();
+            mod_tarea(&state.tareas, id, |t| {
+                t.fase = "INSERTANDO_SQLITE".into();
+                t.progreso_descarga = 100;
+                t.total_registros = total;
+                t.mensaje = format!(
+                    "Guardando {} claves SCIAN del periodo {} en tabla cat_scian...",
+                    total, periodo
+                );
+            });
+            emitir_hud(&app, &state.db_path, &state.tareas);
+
+            let insertados = db::guardar_catalogo_scian_db(&state.db_path, &items)
+                .map_err(|e| format!("Error guardando cat_scian en SQLite: {}", e))?;
+
+            mod_tarea(&state.tareas, id, |t| {
+                t.fase = "COMPLETADO".into();
+                t.registros_procesados = insertados;
+                t.progreso_insercion = 100;
+                t.mensaje = format!(
+                    "Periodo {}: {} claves SCIAN guardadas en SQLite.",
+                    periodo, insertados
+                );
+            });
+            emitir_hud(&app, &state.db_path, &state.tareas);
+            Ok(items)
+        }
+        Err(err) => {
+            mod_tarea(&state.tareas, id, |t| {
+                t.fase = "ERROR".into();
+                t.mensaje = err.clone();
+            });
+            emitir_hud(&app, &state.db_path, &state.tareas);
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
 async fn sincronizar_catalogo_geo_inegi(
     app: AppHandle,
@@ -107,7 +185,7 @@ async fn sincronizar_catalogo_geo_inegi(
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Conectando a https://gaia.inegi.org.mx/wscatgeo/v2/mgee/ ...".into(),
+        mensaje: "Conectando a GAIA INEGI...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -121,7 +199,7 @@ async fn sincronizar_catalogo_geo_inegi(
                 if let Err(e) = db::guardar_entidades_db(&db_path, &entidades) {
                     mod_tarea(&tareas_arc, id, |t| {
                         t.fase = "ERROR".into();
-                        t.mensaje = format!("Error guardando entidades en SQLite: {}", e);
+                        t.mensaje = format!("Error SQLite: {}", e);
                     });
                     emitir_hud(&app, &db_path, &tareas_arc);
                     return;
@@ -134,12 +212,7 @@ async fn sincronizar_catalogo_geo_inegi(
                     let pct = (((idx + 1) as f64 / total_ent as f64) * 100.0) as u8;
                     mod_tarea(&tareas_arc, id, |t| {
                         t.progreso_descarga = pct;
-                        t.mensaje = format!(
-                            "Descargando municipios de {} ({}/{})...",
-                            ent.nomgeo,
-                            idx + 1,
-                            total_ent
-                        );
+                        t.mensaje = format!("Descargando municipios de {}...", ent.nomgeo);
                     });
                     emitir_hud(&app, &db_path, &tareas_arc);
 
@@ -154,9 +227,7 @@ async fn sincronizar_catalogo_geo_inegi(
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "INSERTANDO_SQLITE".into();
                     t.total_registros = total_muns;
-                    t.mensaje = format!("Grabando {} municipios en SQLite...", total_muns);
                 });
-                emitir_hud(&app, &db_path, &tareas_arc);
 
                 let mut insertados = 0;
                 for chunk in todos_los_municipios.chunks(500) {
@@ -178,10 +249,7 @@ async fn sincronizar_catalogo_geo_inegi(
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "COMPLETADO".into();
                     t.progreso_insercion = 100;
-                    t.mensaje = format!(
-                        "Catálogo listo: {} estados y {} municipios grabados en SQLite.",
-                        total_ent, insertados
-                    );
+                    t.mensaje = format!("{} municipios guardados.", insertados);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
                 let _ = app.emit("geo:catalog_ready", ());
@@ -211,18 +279,14 @@ async fn encolar_descarga_cpv(
     let tarea = TareaCola {
         id,
         fuente: "CPV".into(),
-        titulo: format!(
-            "CPV ({} indicadores) • Periodos: {:?}",
-            solicitud.indicadores.len(),
-            solicitud.periodos_filtro
-        ),
-        detalle_geo: format!("{} unidades territoriales", solicitud.destinos.len()),
+        titulo: format!("CPV Real ({} ind.)", solicitud.indicadores.len()),
+        detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 0,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Descargando series del Censo de Población y Vivienda...".into(),
+        mensaje: "Iniciando peticiones INEGI BISE...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -241,7 +305,7 @@ async fn encolar_descarga_cpv(
                 let pct = ((paso_actual as f64 / total_pasos as f64) * 100.0) as u8;
                 mod_tarea(&tareas_arc, id, |t| {
                     t.progreso_descarga = pct;
-                    t.mensaje = format!("Descargando {} de {}...", ind.descripcion, dest.nomgeo);
+                    t.mensaje = format!("GET {} en {}...", ind.id, dest.nomgeo);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
@@ -257,7 +321,7 @@ async fn encolar_descarga_cpv(
         if recolectados.is_empty() {
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
-                t.mensaje = format!("No se obtuvieron registros: {}", ultimo_error);
+                t.mensaje = format!("Fallo: {}", ultimo_error);
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;
@@ -273,10 +337,9 @@ async fn encolar_descarga_cpv(
         for chunk in recolectados.chunks(2000) {
             if let Ok(n) = db::insertar_lote_cpv(&db_path, chunk) {
                 insertados += n;
-                let pct_ins = ((insertados as f64 / total_filas as f64) * 100.0) as u8;
                 mod_tarea(&tareas_arc, id, |t| {
                     t.registros_procesados = insertados;
-                    t.progreso_insercion = pct_ins;
+                    t.progreso_insercion = ((insertados as f64 / total_filas as f64) * 100.0) as u8;
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
             }
@@ -285,7 +348,7 @@ async fn encolar_descarga_cpv(
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "COMPLETADO".into();
             t.progreso_insercion = 100;
-            t.mensaje = format!("{} registros CPV guardados en SQLite.", insertados);
+            t.mensaje = format!("{} filas CPV guardadas.", insertados);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
     });
@@ -300,23 +363,19 @@ async fn encolar_descarga_saic(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-    let total_pasos = (solicitud.destinos.len() * solicitud.series.len()).max(1);
+    let total_pasos = (solicitud.destinos.len() * solicitud.actividades.len()).max(1);
 
     let tarea = TareaCola {
         id,
         fuente: "SAIC".into(),
-        titulo: format!(
-            "SAIC ({} claves SCIAN) • Periodos: {:?}",
-            solicitud.series.len(),
-            solicitud.periodos_filtro
-        ),
-        detalle_geo: format!("{} unidades territoriales", solicitud.destinos.len()),
+        titulo: format!("SAIC Real ({} claves SCIAN)", solicitud.actividades.len()),
+        detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 0,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Descargando actividades económicas SAIC...".into(),
+        mensaje: "Consultando API INEGI...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -330,24 +389,17 @@ async fn encolar_descarga_saic(
         let mut ultimo_error = String::new();
 
         for dest in &solicitud.destinos {
-            for serie in &solicitud.series {
+            for act in &solicitud.actividades {
                 paso_actual += 1;
                 let pct = ((paso_actual as f64 / total_pasos as f64) * 100.0) as u8;
                 mod_tarea(&tareas_arc, id, |t| {
                     t.progreso_descarga = pct;
-                    t.mensaje = format!(
-                        "Descargando SCIAN {} en {}...",
-                        serie.codigo_scian, dest.nomgeo
-                    );
+                    t.mensaje = format!("GET SCIAN {} en {}...", act.codigo_scian, dest.nomgeo);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
-                match saic::descargar_saic_real_por_destino(
-                    dest,
-                    serie,
-                    &solicitud.periodos_filtro,
-                )
-                .await
+                match saic::descargar_saic_real_por_destino(dest, act, &solicitud.periodos_filtro)
+                    .await
                 {
                     Ok(mut filas) => recolectados.append(&mut filas),
                     Err(e) => ultimo_error = e,
@@ -358,7 +410,7 @@ async fn encolar_descarga_saic(
         if recolectados.is_empty() {
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
-                t.mensaje = format!("No se obtuvieron registros SAIC: {}", ultimo_error);
+                t.mensaje = format!("Fallo: {}", ultimo_error);
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;
@@ -372,21 +424,31 @@ async fn encolar_descarga_saic(
 
         let mut insertados = 0;
         for chunk in recolectados.chunks(2000) {
-            if let Ok(n) = db::insertar_lote_saic(&db_path, chunk) {
-                insertados += n;
-                let pct_ins = ((insertados as f64 / total_filas as f64) * 100.0) as u8;
-                mod_tarea(&tareas_arc, id, |t| {
-                    t.registros_procesados = insertados;
-                    t.progreso_insercion = pct_ins;
-                });
-                emitir_hud(&app, &db_path, &tareas_arc);
+            match db::insertar_lote_saic(&db_path, chunk) {
+                Ok(n) => {
+                    insertados += n;
+                    mod_tarea(&tareas_arc, id, |t| {
+                        t.registros_procesados = insertados;
+                        t.progreso_insercion =
+                            ((insertados as f64 / total_filas as f64) * 100.0) as u8;
+                    });
+                    emitir_hud(&app, &db_path, &tareas_arc);
+                }
+                Err(e) => {
+                    mod_tarea(&tareas_arc, id, |t| {
+                        t.fase = "ERROR".into();
+                        t.mensaje = format!("SQLite Error: {}", e);
+                    });
+                    emitir_hud(&app, &db_path, &tareas_arc);
+                    return;
+                }
             }
         }
 
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "COMPLETADO".into();
             t.progreso_insercion = 100;
-            t.mensaje = format!("{} registros SAIC guardados en SQLite.", insertados);
+            t.mensaje = format!("{} filas SAIC guardadas.", insertados);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
     });
@@ -441,6 +503,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             obtener_entidades_locales,
             obtener_municipios_locales,
+            obtener_catalogo_scian_local,
+            sincronizar_catalogo_scian_periodo,
             sincronizar_catalogo_geo_inegi,
             encolar_descarga_cpv,
             encolar_descarga_saic,

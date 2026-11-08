@@ -29,6 +29,17 @@ pub struct DestinoGeo {
     pub nomgeo: String,
 }
 
+/// Clave económica descargada de la API del INEGI y almacenada en SQLite por periodo censal
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemCatalogoScian {
+    pub periodo: i32,
+    pub codigo_scian: String,
+    pub codigo_padre: String,
+    pub descripcion_scian: String,
+    pub nivel: u8,
+    pub indicador_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistroCPV {
     pub cvegeo: String,
@@ -59,6 +70,7 @@ pub struct RegistroSAIC {
 pub struct ResumenBD {
     pub entidades_guardadas: i64,
     pub municipios_guardados: i64,
+    pub claves_scian_guardadas: i64,
     pub registros_cpv: i64,
     pub registros_saic: i64,
     pub confidenciales_saic: i64,
@@ -68,6 +80,7 @@ pub struct ResumenBD {
 pub struct EstadoDescargas {
     pub llaves_cpv: Vec<String>,
     pub llaves_saic: Vec<String>,
+    pub periodos_scian_sincronizados: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,31 +131,32 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
 
     let conn = Connection::open(db_path)?;
 
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = OFF;
+        ",
+    )?;
+
     let esquema_valido: bool = conn
-        .prepare("SELECT cvegeo, indicador_id FROM cpv_demografia LIMIT 1")
+        .prepare("SELECT periodo, codigo_scian, codigo_padre, indicador_id FROM cat_scian LIMIT 1")
         .is_ok()
         && conn
-            .prepare("SELECT cve_ent, nomgeo FROM cat_entidades LIMIT 1")
+            .prepare("SELECT cvegeo, codigo_scian, periodo, valor FROM saic_economia LIMIT 1")
             .is_ok();
 
     if !esquema_valido {
         conn.execute_batch(
             "
-            DROP TABLE IF EXISTS cpv_demografia;
             DROP TABLE IF EXISTS saic_economia;
-            DROP TABLE IF EXISTS catalogo_geo;
-            DROP TABLE IF EXISTS cat_entidades;
-            DROP TABLE IF EXISTS cat_municipios;
+            DROP TABLE IF EXISTS cat_scian;
             ",
         )?;
     }
 
     conn.execute_batch(
         "
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA foreign_keys = ON;
-
         CREATE TABLE IF NOT EXISTS cat_entidades (
             cve_ent TEXT PRIMARY KEY,
             nomgeo TEXT NOT NULL,
@@ -159,6 +173,18 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             pob_total INTEGER DEFAULT 0,
             fecha_sincronizacion DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY(cve_ent) REFERENCES cat_entidades(cve_ent)
+        );
+
+        -- Tabla propia para las claves económicas SCIAN descargadas por PERIODO desde la API del INEGI
+        CREATE TABLE IF NOT EXISTS cat_scian (
+            periodo INTEGER NOT NULL,
+            codigo_scian TEXT NOT NULL,
+            codigo_padre TEXT NOT NULL,
+            descripcion_scian TEXT NOT NULL,
+            nivel INTEGER NOT NULL,
+            indicador_id TEXT NOT NULL,
+            fecha_sincronizacion DATETIME DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (periodo, codigo_scian)
         );
 
         CREATE TABLE IF NOT EXISTS cpv_demografia (
@@ -188,23 +214,15 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             valor REAL NOT NULL,
             es_confidencial INTEGER DEFAULT 0,
             fecha_descarga DATETIME DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(cvegeo, indicador_id, codigo_scian, periodo)
-        );
-
-        CREATE TABLE IF NOT EXISTS productos_analisis (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            titulo TEXT NOT NULL,
-            proyecto TEXT NOT NULL,
-            modelo TEXT NOT NULL,
-            parametros_json TEXT NOT NULL,
-            resultados_json TEXT NOT NULL,
-            notas TEXT DEFAULT '',
-            fecha_creacion DATETIME DEFAULT CURRENT_TIMESTAMP
+            UNIQUE(cvegeo, codigo_scian, periodo)
         );
 
         CREATE INDEX IF NOT EXISTS idx_mun_ent ON cat_municipios(cve_ent);
+        CREATE INDEX IF NOT EXISTS idx_scian_periodo ON cat_scian(periodo, codigo_padre);
         CREATE INDEX IF NOT EXISTS idx_cpv_busqueda ON cpv_demografia(cvegeo, periodo, indicador_id);
         CREATE INDEX IF NOT EXISTS idx_saic_busqueda ON saic_economia(cvegeo, periodo, codigo_scian);
+
+        PRAGMA foreign_keys = ON;
         ",
     )?;
 
@@ -250,6 +268,62 @@ pub fn guardar_municipios_db(db_path: &PathBuf, municipios: &[MunicipioGeo]) -> 
     }
     tx.commit()?;
     Ok(municipios.len())
+}
+
+/// Guarda en SQLite todas las claves SCIAN descargadas de la API para un periodo específico
+pub fn guardar_catalogo_scian_db(db_path: &PathBuf, items: &[ItemCatalogoScian]) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO cat_scian (
+                periodo, codigo_scian, codigo_padre, descripcion_scian, nivel, indicador_id, fecha_sincronizacion
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, CURRENT_TIMESTAMP)",
+        )?;
+        for item in items {
+            stmt.execute(params![
+                item.periodo,
+                item.codigo_scian,
+                item.codigo_padre,
+                item.descripcion_scian,
+                item.nivel,
+                item.indicador_id
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(items.len())
+}
+
+/// Lee desde SQLite las claves SCIAN guardadas para un periodo censal
+pub fn leer_catalogo_scian_por_periodo_db(
+    db_path: &PathBuf,
+    periodo: i32,
+) -> Result<Vec<ItemCatalogoScian>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT periodo, codigo_scian, codigo_padre, descripcion_scian, nivel, indicador_id
+         FROM cat_scian
+         WHERE periodo = ?1
+         ORDER BY nivel ASC, codigo_scian ASC",
+    )?;
+    let rows = stmt.query_map(params![periodo], |r| {
+        Ok(ItemCatalogoScian {
+            periodo: r.get(0)?,
+            codigo_scian: r.get(1)?,
+            codigo_padre: r.get(2)?,
+            descripcion_scian: r.get(3)?,
+            nivel: r.get(4)?,
+            indicador_id: r.get(5)?,
+        })
+    })?;
+    let mut lista = Vec::new();
+    for r in rows {
+        lista.push(r?);
+    }
+    Ok(lista)
 }
 
 pub fn leer_entidades_db(db_path: &PathBuf) -> Result<Vec<EntidadGeo>> {
@@ -301,16 +375,14 @@ pub fn leer_municipios_por_entidad_db(
 
 pub fn insertar_lote_cpv(db_path: &PathBuf, lote: &[RegistroCPV]) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO cpv_demografia (cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(cvegeo, indicador_id, periodo)
-             DO UPDATE SET
-                valor = excluded.valor,
-                indicador_nombre = excluded.indicador_nombre,
-                fecha_descarga = CURRENT_TIMESTAMP",
+            "INSERT OR REPLACE INTO cpv_demografia (
+                cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor, fecha_descarga
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
         )?;
         for r in lote {
             stmt.execute(params![
@@ -331,19 +403,15 @@ pub fn insertar_lote_cpv(db_path: &PathBuf, lote: &[RegistroCPV]) -> Result<usiz
 
 pub fn insertar_lote_saic(db_path: &PathBuf, lote: &[RegistroSAIC]) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction()?;
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO saic_economia (
+            "INSERT OR REPLACE INTO saic_economia (
                 cvegeo, cve_ent, cve_mun, nomgeo, indicador_id,
-                codigo_scian, descripcion_scian, periodo, valor, es_confidencial
+                codigo_scian, descripcion_scian, periodo, valor, es_confidencial, fecha_descarga
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(cvegeo, indicador_id, codigo_scian, periodo)
-             DO UPDATE SET
-                valor = excluded.valor,
-                es_confidencial = excluded.es_confidencial,
-                fecha_descarga = CURRENT_TIMESTAMP",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CURRENT_TIMESTAMP)",
         )?;
         for r in lote {
             stmt.execute(params![
@@ -372,6 +440,9 @@ pub fn obtener_resumen_bd(db_path: &PathBuf) -> Result<ResumenBD> {
     let municipios_guardados: i64 = conn
         .query_row("SELECT COUNT(*) FROM cat_municipios", [], |r| r.get(0))
         .unwrap_or(0);
+    let claves_scian_guardadas: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cat_scian", [], |r| r.get(0))
+        .unwrap_or(0);
     let registros_cpv: i64 = conn
         .query_row("SELECT COUNT(*) FROM cpv_demografia", [], |r| r.get(0))
         .unwrap_or(0);
@@ -389,13 +460,13 @@ pub fn obtener_resumen_bd(db_path: &PathBuf) -> Result<ResumenBD> {
     Ok(ResumenBD {
         entidades_guardadas,
         municipios_guardados,
+        claves_scian_guardadas,
         registros_cpv,
         registros_saic,
         confidenciales_saic,
     })
 }
 
-/// Devuelve las llaves compuestas exactas "cvegeo|id|periodo" para evaluar cobertura real por municipio/estado
 pub fn obtener_estado_descargas_db(db_path: &PathBuf) -> Result<EstadoDescargas> {
     let conn = Connection::open(db_path)?;
 
@@ -421,13 +492,22 @@ pub fn obtener_estado_descargas_db(db_path: &PathBuf) -> Result<EstadoDescargas>
         }
     }
 
+    let mut periodos_scian_sincronizados = Vec::new();
+    if let Ok(mut s) = conn.prepare("SELECT DISTINCT periodo FROM cat_scian ORDER BY periodo ASC") {
+        if let Ok(rows) = s.query_map([], |r| r.get::<_, i32>(0)) {
+            for r in rows.flatten() {
+                periodos_scian_sincronizados.push(r);
+            }
+        }
+    }
+
     Ok(EstadoDescargas {
         llaves_cpv,
         llaves_saic,
+        periodos_scian_sincronizados,
     })
 }
 
-/// Ejecuta los modelos matemáticos (CAGR, LQ, Shift-Share y Clasificación de Clústeres) sobre los datos descargados en SQLite
 pub fn ejecutar_consulta_analitica_db(
     db_path: &PathBuf,
     params: ParametrosConsultaAnalitica,
@@ -435,7 +515,6 @@ pub fn ejecutar_consulta_analitica_db(
     let conn = Connection::open(db_path)?;
     let n_anios = (params.anio_final - params.anio_inicial).max(1) as f64;
 
-    // 1. Obtener población CPV inicial y final del territorio estudiado
     let pob_ini: f64 = conn
         .query_row(
             "SELECT COALESCE(MAX(valor), 0.0) FROM cpv_demografia WHERE cvegeo = ?1 AND periodo <= ?2",
@@ -458,7 +537,6 @@ pub fn ejecutar_consulta_analitica_db(
         0.0
     };
 
-    // 2. Leer registros SAIC de la región de estudio para año inicial y año final
     let mut map_reg_ini: HashMap<String, (String, f64, bool)> = HashMap::new();
     let mut map_reg_fin: HashMap<String, (String, f64, bool)> = HashMap::new();
 
@@ -494,7 +572,6 @@ pub fn ejecutar_consulta_analitica_db(
         }
     }
 
-    // 3. Leer registros SAIC de la economía de referencia (Nacional "00" o Estatal)
     let mut map_ref_ini: HashMap<String, f64> = HashMap::new();
     let mut map_ref_fin: HashMap<String, f64> = HashMap::new();
     {
@@ -517,7 +594,6 @@ pub fn ejecutar_consulta_analitica_db(
         }
     }
 
-    // Si aún no se ha descargado la referencia separada, usar la sumatoria disponible en la BD
     if map_ref_ini.is_empty() && map_ref_fin.is_empty() {
         let mut stmt = conn.prepare(
             "SELECT codigo_scian, periodo, SUM(valor)
@@ -537,7 +613,6 @@ pub fn ejecutar_consulta_analitica_db(
         }
     }
 
-    // 4. Unificar todas las claves SCIAN detectadas
     let mut claves: Vec<String> = map_reg_ini
         .keys()
         .chain(map_reg_fin.keys())
@@ -558,6 +633,9 @@ pub fn ejecutar_consulta_analitica_db(
     let mut total_confidenciales = 0;
 
     for cod in claves {
+        let en_ini = map_reg_ini.contains_key(&cod);
+        let en_fin = map_reg_fin.contains_key(&cod);
+
         let (desc_i, v_reg_ini, conf_i) = map_reg_ini
             .get(&cod)
             .cloned()
@@ -592,7 +670,6 @@ pub fn ejecutar_consulta_analitica_db(
             0.0
         };
 
-        // Descomposición Shift-Share (Efecto Nacional, Efecto Sectorial, Efecto Competitivo)
         let tasa_sec_ref = if v_ref_ini > 0.0 {
             (v_ref_fin - v_ref_ini) / v_ref_ini
         } else {
@@ -610,8 +687,10 @@ pub fn ejecutar_consulta_analitica_db(
 
         let clasificacion = if es_confidencial {
             "Reserva Estadística (Art. 38 LSNIEG)".to_string()
-        } else if v_reg_ini == 0.0 && v_reg_fin > 0.0 {
-            "Actividad Emergente".to_string()
+        } else if !en_ini && en_fin {
+            format!("Actividad Emergente (Creada en SCIAN {})", params.anio_final)
+        } else if en_ini && !en_fin {
+            format!("Actividad Extinta (Desapareció tras {})", params.anio_inicial)
         } else if lq_fin >= 1.2 && efecto_competitivo >= 0.0 {
             "Clúster Estratégico / Motor Regional".to_string()
         } else if lq_fin >= 1.0 && efecto_competitivo < 0.0 {

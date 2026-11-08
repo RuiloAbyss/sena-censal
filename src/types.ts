@@ -20,6 +20,16 @@ export interface DestinoGeo {
   nomgeo: string;
 }
 
+export interface ItemCatalogoScian {
+  codigo_scian: string;
+  codigo_padre: string;
+  descripcion_scian: string;
+  nivel: number;
+  indicador_id: string;
+  banco: string;
+  periodos_csv: string;
+}
+
 export interface IndicadorMetaCPV {
   id: string;
   descripcion: string;
@@ -39,6 +49,7 @@ export interface NodoScian {
   nivel: number; // 2=Sector, 3=Subsector, 4=Rama, 5=Subrama, 6=Clase
   indicador_id: string;
   banco: string;
+  periodos: number[];
   hijos: NodoScian[];
 }
 
@@ -58,18 +69,15 @@ export interface TareaCola {
 export interface ResumenBD {
   entidades_guardadas: number;
   municipios_guardados: number;
+  derivaciones_scian_guardadas: number;
   registros_cpv: number;
   registros_saic: number;
   confidenciales_saic: number;
 }
 
-/**
- * Almacena las llaves exactas "cvegeo|id|periodo" para saber con precisión
- * si un municipio/estado específico tiene descargado cierto indicador y año.
- */
 export interface EstadoDescargas {
-  llaves_cpv: string[];  // Formato: "18017|1002000001|2020"
-  llaves_saic: string[]; // Formato: "18017|311811|2019"
+  llaves_cpv: string[];
+  llaves_saic: string[];
 }
 
 export interface EstadoHUD {
@@ -78,15 +86,14 @@ export interface EstadoHUD {
   descargas: EstadoDescargas;
 }
 
-// --- ESTRUCTURAS PARA LA FILA 2: CONSTRUIR CONSULTA ---
 export interface ParametrosConsultaAnalitica {
   modelo: "LQ_ESPECIALIZACION" | "SHIFT_SHARE_INTERCENSAL" | "CLUSTERS_FREGOSO";
   cvegeo_estudio: string;
   nomgeo_estudio: string;
-  cvegeo_referencia: string; // "00" Nacional o clave estatal ej. "18"
+  cvegeo_referencia: string;
   anio_inicial: number;
   anio_final: number;
-  nivel_scian_filtro: number; // 0 = Todos, 2 = Sector, 3 = Subsector, 4 = Rama, 5 = Subrama, 6 = Clase
+  nivel_scian_filtro: number;
 }
 
 export interface FilaResultadoAnalitico {
@@ -113,4 +120,28 @@ export interface ResultadoConsultaAnalitica {
   total_actividades_evaluadas: number;
   total_confidenciales: number;
   filas: FilaResultadoAnalitico[];
+}
+
+export interface ItemCatalogoScian {
+  periodo: number;
+  codigo_scian: string;
+  codigo_padre: string;
+  descripcion_scian: string;
+  nivel: number;
+}
+
+export interface EstadoDescargas {
+  llaves_cpv: string[];
+  llaves_saic: string[];
+  periodos_scian_escaneados: number[];
+}
+
+export interface NodoScianApi {
+  codigo_scian: string;
+  codigo_padre: string;
+  descripcion_scian: string;
+  nivel: number;
+  tiene_hijos: boolean;
+  periodos_censales: number[];
+  hijos: NodoScianApi[];
 }

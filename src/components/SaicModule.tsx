@@ -1,278 +1,20 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { DestinoGeo, IndicadorScianMeta, NodoScian } from "../types";
+import { DestinoGeo, ItemCatalogoScian } from "../types";
 import { CheckCircleIcon, ChevronRightIcon, DownloadIcon } from "./Icons";
 
 interface Props {
   destinos: DestinoGeo[];
-  setLlavesSaic: Set<string>; // Formato "cvegeo|codigo_scian|periodo"
+  setLlavesSaic: Set<string>;
   onAbrirHud: () => void;
 }
 
-const ARBOL_SCIAN_JERARQUICO: NodoScian[] = [
-  {
-    codigo: "11",
-    descripcion: "Agricultura, cría y explotación de animales, aprovechamiento forestal, pesca y caza",
-    nivel: 2,
-    indicador_id: "628194",
-    banco: "BIE-BISE",
-    hijos: [
-      {
-        codigo: "111",
-        descripcion: "Agricultura",
-        nivel: 3,
-        indicador_id: "628194",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "1111",
-            descripcion: "Cultivo de semillas oleaginosas, leguminosas y cereales",
-            nivel: 4,
-            indicador_id: "628194",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "11115",
-                descripcion: "Cultivo de maíz y trigo",
-                nivel: 5,
-                indicador_id: "628194",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "111151",
-                    descripcion: "Cultivo de maíz grano",
-                    nivel: 6,
-                    indicador_id: "628194",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-      {
-        codigo: "114",
-        descripcion: "Pesca, caza y captura",
-        nivel: 3,
-        indicador_id: "628194",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "1141",
-            descripcion: "Pesca y acuicultura",
-            nivel: 4,
-            indicador_id: "628194",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "11411",
-                descripcion: "Pesca de camarón y especies marinas",
-                nivel: 5,
-                indicador_id: "628194",
-                banco: "BIE-BISE",
-                hijos: [],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-  {
-    codigo: "31-33",
-    descripcion: "Industrias manufactureras",
-    nivel: 2,
-    indicador_id: "735879",
-    banco: "BIE-BISE",
-    hijos: [
-      {
-        codigo: "311",
-        descripcion: "Industria alimentaria",
-        nivel: 3,
-        indicador_id: "735879",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "3118",
-            descripcion: "Elaboración de productos de panadería y tortillas",
-            nivel: 4,
-            indicador_id: "735879",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "31181",
-                descripcion: "Elaboración de pan y otros productos de panadería",
-                nivel: 5,
-                indicador_id: "735879",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "311811",
-                    descripcion: "Panificación industrial",
-                    nivel: 6,
-                    indicador_id: "735879",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                  {
-                    codigo: "311812",
-                    descripcion: "Panificación tradicional",
-                    nivel: 6,
-                    indicador_id: "735879",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-              {
-                codigo: "31183",
-                descripcion: "Elaboración de tortillas de maíz y molienda de nixtamal",
-                nivel: 5,
-                indicador_id: "735879",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "311830",
-                    descripcion: "Elaboración de tortillas de maíz y molienda de nixtamal",
-                    nivel: 6,
-                    indicador_id: "735879",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-      {
-        codigo: "334",
-        descripcion: "Fabricación de equipo de computación, comunicación y medición",
-        nivel: 3,
-        indicador_id: "735879",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "3341",
-            descripcion: "Fabricación de computadoras y equipo periférico",
-            nivel: 4,
-            indicador_id: "735879",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "33411",
-                descripcion: "Fabricación de computadoras y equipo periférico",
-                nivel: 5,
-                indicador_id: "735879",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "334110",
-                    descripcion: "Fabricación de computadoras y equipo periférico",
-                    nivel: 6,
-                    indicador_id: "735879",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-  {
-    codigo: "46",
-    descripcion: "Comercio al por menor",
-    nivel: 2,
-    indicador_id: "736183",
-    banco: "BIE-BISE",
-    hijos: [
-      {
-        codigo: "461",
-        descripcion: "Comercio al por menor de abarrotes, alimentos, bebidas, hielo y tabaco",
-        nivel: 3,
-        indicador_id: "736183",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "4611",
-            descripcion: "Comercio al por menor de abarrotes y alimentos",
-            nivel: 4,
-            indicador_id: "736183",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "46111",
-                descripcion: "Comercio al por menor en tiendas de abarrotes, ultramarinos y misceláneas",
-                nivel: 5,
-                indicador_id: "736183",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "461110",
-                    descripcion: "Comercio al por menor en tiendas de abarrotes, ultramarinos y misceláneas",
-                    nivel: 6,
-                    indicador_id: "736183",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-  {
-    codigo: "54",
-    descripcion: "Servicios profesionales, científicos y técnicos",
-    nivel: 2,
-    indicador_id: "737121",
-    banco: "BIE-BISE",
-    hijos: [
-      {
-        codigo: "541",
-        descripcion: "Servicios profesionales, científicos y técnicos",
-        nivel: 3,
-        indicador_id: "737121",
-        banco: "BIE-BISE",
-        hijos: [
-          {
-            codigo: "5415",
-            descripcion: "Servicios de diseño de sistemas de cómputo y servicios relacionados",
-            nivel: 4,
-            indicador_id: "737121",
-            banco: "BIE-BISE",
-            hijos: [
-              {
-                codigo: "54151",
-                descripcion: "Servicios de diseño de sistemas de cómputo y servicios relacionados",
-                nivel: 5,
-                indicador_id: "737121",
-                banco: "BIE-BISE",
-                hijos: [
-                  {
-                    codigo: "541510",
-                    descripcion: "Servicios de diseño de sistemas de cómputo y servicios relacionados",
-                    nivel: 6,
-                    indicador_id: "737121",
-                    banco: "BIE-BISE",
-                    hijos: [],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  },
-];
+interface NodoArbolScian {
+  item: ItemCatalogoScian;
+  hijos: NodoArbolScian[];
+}
+
+const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
 
 const ETIQUETA_NIVEL: Record<number, { txt: string; badge: string }> = {
   2: { txt: "Sector (2d)", badge: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
@@ -282,153 +24,180 @@ const ETIQUETA_NIVEL: Record<number, { txt: string; badge: string }> = {
   6: { txt: "Clase (6d)", badge: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30" },
 };
 
-const PERIODOS_SAIC_OFICIALES = [2004, 2009, 2014, 2019, 2024];
+function construirArbolDesdeSQLite(items: ItemCatalogoScian[]): NodoArbolScian[] {
+  const mapa = new Map<string, NodoArbolScian>();
+  const raices: NodoArbolScian[] = [];
 
-function aplanarArbol(nodos: NodoScian[]): IndicadorScianMeta[] {
-  let res: IndicadorScianMeta[] = [];
-  for (const n of nodos) {
-    res.push({
-      indicador_id: n.indicador_id,
-      codigo_scian: n.codigo,
-      descripcion_scian: n.descripcion,
-      nivel: n.nivel,
-      banco: n.banco,
-    });
-    if (n.hijos.length > 0) {
-      res = res.concat(aplanarArbol(n.hijos));
+  for (const it of items) {
+    mapa.set(it.codigo_scian, { item: it, hijos: [] });
+  }
+
+  for (const it of items) {
+    const nodo = mapa.get(it.codigo_scian)!;
+    if (it.codigo_padre && mapa.has(it.codigo_padre)) {
+      mapa.get(it.codigo_padre)!.hijos.push(nodo);
+    } else {
+      raices.push(nodo);
     }
+  }
+
+  return raices;
+}
+
+function obtenerCodigosSubarbol(nodo: NodoArbolScian): string[] {
+  let res = [nodo.item.codigo_scian];
+  for (const h of nodo.hijos) {
+    res = res.concat(obtenerCodigosSubarbol(h));
   }
   return res;
 }
 
 export default function SaicModule({ destinos, setLlavesSaic, onAbrirHud }: Props) {
-  const todosLosNodosPlanos = useMemo(() => aplanarArbol(ARBOL_SCIAN_JERARQUICO), []);
+  const [periodoActivo, setPeriodoActivo] = useState<number>(2024);
+  const [catalogoPeriodo, setCatalogoPeriodo] = useState<ItemCatalogoScian[]>([]);
+  const [sincronizandoClaves, setSincronizandoClaves] = useState(false);
+  const [errorApi, setErrorApi] = useState("");
 
-  const [scianSel, setScianSel] = useState<string[]>(["31-33", "311", "3118", "311811"]);
-  const [periodosSel, setPeriodosSel] = useState<number[]>([2014, 2019, 2024]);
-  const [expandidos, setExpandidos] = useState<Record<string, boolean>>({
-    "31-33": true,
-    "311": true,
-    "3118": true,
-    "31181": true,
-  });
+  const [scianSel, setScianSel] = useState<string[]>([]);
+  const [expandidos, setExpandidos] = useState<Record<string, boolean>>({});
   const [busqueda, setBusqueda] = useState("");
-  const [nivelFiltro, setNivelFiltro] = useState<number>(0); // 0 = Todos los niveles
+  const [nivelFiltro, setNivelFiltro] = useState<number>(0);
 
-  /**
-   * Evalúa si una clave SCIAN específica ya está descargada en SQLite
-   * para TODOS los destinos seleccionados y TODOS los periodos marcados.
-   */
-  function estaScianDescargadoEnSeleccion(codigoScian: string): boolean {
-    if (destinos.length === 0 || periodosSel.length === 0) return false;
-    for (const d of destinos) {
-      for (const anio of periodosSel) {
-        if (!setLlavesSaic.has(`${d.cvegeo}|${codigoScian}|${anio}`)) {
-          return false;
-        }
-      }
+  // Cada vez que el usuario cambia de periodo censal, consulta la tabla local `cat_scian`
+  useEffect(() => {
+    consultarClavesGuardadasEnSQLite(periodoActivo);
+  }, [periodoActivo]);
+
+  async function consultarClavesGuardadasEnSQLite(periodo: number) {
+    setErrorApi("");
+    try {
+      const guardadas = await invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
+        periodo,
+      });
+      setCatalogoPeriodo(guardadas);
+      setScianSel([]);
+    } catch (e) {
+      setErrorApi(String(e));
     }
-    return true;
   }
 
-  function estaPeriodoSaicDescargado(anio: number): boolean {
-    if (destinos.length === 0 || scianSel.length === 0) return false;
-    for (const d of destinos) {
-      for (const cod of scianSel) {
-        if (!setLlavesSaic.has(`${d.cvegeo}|${cod}|${anio}`)) {
-          return false;
-        }
-      }
+  // Descarga todas las claves SCIAN del periodo desde la API del INEGI y las graba en `cat_scian`
+  async function handleDescargarClavesDePeriodo() {
+    setSincronizandoClaves(true);
+    setErrorApi("");
+    onAbrirHud();
+    try {
+      const nuevasClaves = await invoke<ItemCatalogoScian[]>(
+        "sincronizar_catalogo_scian_periodo",
+        { periodo: periodoActivo }
+      );
+      setCatalogoPeriodo(nuevasClaves);
+    } catch (e) {
+      setErrorApi(String(e));
+    } finally {
+      setSincronizandoClaves(false);
     }
-    return true;
   }
 
-  function toggleExpandir(codigo: string) {
-    setExpandidos((prev) => ({ ...prev, [codigo]: !prev[codigo] }));
-  }
+  const arbolScian = useMemo(
+    () => construirArbolDesdeSQLite(catalogoPeriodo),
+    [catalogoPeriodo]
+  );
+  const setSeleccionados = useMemo(() => new Set(scianSel), [scianSel]);
 
-  function toggleSeleccionConSubarbol(nodo: NodoScian, incluirHijos: boolean) {
-    const codigosObjetivo = incluirHijos
-      ? aplanarArbol([nodo]).map((x) => x.codigo_scian)
-      : [nodo.codigo];
-    const yaEstaba = scianSel.includes(nodo.codigo);
+  // Selección y deselección en cascada: Padre <-> Todos los Hijos
+  function handleToggleCascadaPadreHijos(nodo: NodoArbolScian) {
+    const todosDelSubarbol = obtenerCodigosSubarbol(nodo);
+    const estaMarcado = setSeleccionados.has(nodo.item.codigo_scian);
 
     setScianSel((prev) => {
-      if (yaEstaba) {
-        return prev.filter((c) => !codigosObjetivo.includes(c));
+      if (estaMarcado) {
+        const quitar = new Set(todosDelSubarbol);
+        return prev.filter((c) => !quitar.has(c));
       } else {
-        return Array.from(new Set([...prev, ...codigosObjetivo]));
+        return Array.from(new Set([...prev, ...todosDelSubarbol]));
       }
     });
   }
 
-  async function handleDescargarSeleccion() {
-    if (scianSel.length === 0 || periodosSel.length === 0 || destinos.length === 0) return;
+  function tieneAlgunosHijosMarcados(nodo: NodoArbolScian): boolean {
+    if (nodo.hijos.length === 0) return false;
+    const hijos = obtenerCodigosSubarbol(nodo).slice(1);
+    const marcados = hijos.filter((c) => setSeleccionados.has(c)).length;
+    return marcados > 0 && marcados < hijos.length;
+  }
+
+  function estaNodoDescargadoEnSeleccion(nodo: NodoArbolScian): boolean {
+    if (destinos.length === 0) return false;
+    const codigos = obtenerCodigosSubarbol(nodo);
+    for (const d of destinos) {
+      for (const cod of codigos) {
+        if (!setLlavesSaic.has(`${d.cvegeo}|${cod}|${periodoActivo}`)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  async function handleDescargarDatosEconomicos() {
+    if (scianSel.length === 0 || destinos.length === 0) return;
     onAbrirHud();
-    const series = todosLosNodosPlanos.filter((n) => scianSel.includes(n.codigo_scian));
+    const actividades = catalogoPeriodo.filter((it) =>
+      setSeleccionados.has(it.codigo_scian)
+    );
     await invoke("encolar_descarga_saic", {
       solicitud: {
         destinos,
-        series,
-        periodos_filtro: periodosSel,
+        actividades,
+        periodos_filtro: [periodoActivo],
       },
     });
   }
 
-  async function handleDescargarNodoIndividual(nodo: NodoScian) {
-    if (periodosSel.length === 0 || destinos.length === 0) return;
-    onAbrirHud();
-    await invoke("encolar_descarga_saic", {
-      solicitud: {
-        destinos,
-        series: [
-          {
-            indicador_id: nodo.indicador_id,
-            codigo_scian: nodo.codigo,
-            descripcion_scian: nodo.descripcion,
-            nivel: nodo.nivel,
-            banco: nodo.banco,
-          },
-        ],
-        periodos_filtro: periodosSel,
-      },
-    });
-  }
-
-  function renderNodo(nodo: NodoScian, profundidad = 0) {
+  function renderNodo(nodo: NodoArbolScian, profundidad = 0) {
+    const { codigo_scian, descripcion_scian, nivel } = nodo.item;
     const q = busqueda.trim().toLowerCase();
-    const coincideTexto =
+    const okTexto =
       !q ||
-      nodo.codigo.toLowerCase().includes(q) ||
-      nodo.descripcion.toLowerCase().includes(q);
-    const coincideNivel = nivelFiltro === 0 || nodo.nivel === nivelFiltro;
-    const mostrarFila = coincideTexto && coincideNivel;
+      codigo_scian.toLowerCase().includes(q) ||
+      descripcion_scian.toLowerCase().includes(q);
+    const okNivel = nivelFiltro === 0 || nivel === nivelFiltro;
+    const mostrar = okTexto && okNivel;
 
-    const abierto = Boolean(expandidos[nodo.codigo]) || q !== "" || nivelFiltro !== 0;
-    const checked = scianSel.includes(nodo.codigo);
-    const descargadoExacto = estaScianDescargadoEnSeleccion(nodo.codigo);
-    const infoNivel = ETIQUETA_NIVEL[nodo.nivel] || {
-      txt: `Nivel ${nodo.nivel}`,
+    const abierto = Boolean(expandidos[codigo_scian]) || q !== "" || nivelFiltro !== 0;
+    const checked = setSeleccionados.has(codigo_scian);
+    const parcial = tieneAlgunosHijosMarcados(nodo);
+    const descargado = estaNodoDescargadoEnSeleccion(nodo);
+    const numHijos = obtenerCodigosSubarbol(nodo).length - 1;
+    const info = ETIQUETA_NIVEL[nivel] || {
+      txt: `Nivel ${nivel}`,
       badge: "bg-slate-800 text-slate-300",
     };
 
     return (
-      <div key={nodo.codigo} className="select-none">
-        {mostrarFila && (
+      <div key={codigo_scian} className="select-none">
+        {mostrar && (
           <div
             style={{ marginLeft: `${nivelFiltro === 0 ? profundidad * 18 : 0}px` }}
             className={`flex items-center justify-between px-3 py-2 my-1 rounded-lg border text-xs transition ${
               checked
                 ? "bg-emerald-950/30 border-emerald-500/50 text-white"
-                : "bg-[#0B0F17] border-slate-800 text-slate-300 hover:border-slate-700"
+                : parcial
+                ? "bg-emerald-950/15 border-emerald-500/30 text-slate-200"
+                : "bg-[#0B0F17] border-slate-800 text-slate-300"
             }`}
           >
             <div className="flex items-center gap-2 min-w-0 flex-1">
               {nodo.hijos.length > 0 && nivelFiltro === 0 ? (
                 <button
-                  onClick={() => toggleExpandir(nodo.codigo)}
+                  onClick={() =>
+                    setExpandidos((prev) => ({
+                      ...prev,
+                      [codigo_scian]: !prev[codigo_scian],
+                    }))
+                  }
                   className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-white"
-                  title="Desglosar subactividades SCIAN"
                 >
                   <ChevronRightIcon expanded={abierto} />
                 </button>
@@ -439,51 +208,37 @@ export default function SaicModule({ destinos, setLlavesSaic, onAbrirHud }: Prop
               <input
                 type="checkbox"
                 checked={checked}
-                onChange={() => toggleSeleccionConSubarbol(nodo, false)}
+                ref={(el) => {
+                  if (el) el.indeterminate = !checked && parcial;
+                }}
+                onChange={() => handleToggleCascadaPadreHijos(nodo)}
                 className="cursor-pointer"
               />
 
               <span className="font-mono font-bold text-[11px] px-2 py-0.5 rounded bg-slate-900 text-emerald-400 border border-slate-800 shrink-0">
-                {nodo.codigo}
+                {codigo_scian}
               </span>
 
               <span
-                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${infoNivel.badge}`}
+                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${info.badge}`}
               >
-                {infoNivel.txt}
+                {info.txt}
               </span>
 
-              <span className="truncate font-medium" title={nodo.descripcion}>
-                {nodo.descripcion}
+              <span className="truncate font-medium" title={descripcion_scian}>
+                {descripcion_scian}
               </span>
+
+              {numHijos > 0 && (
+                <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                  (+{numHijos} hijos)
+                </span>
+              )}
             </div>
 
-            <div className="flex items-center gap-2 shrink-0 ml-2">
-              {nodo.hijos.length > 0 && (
-                <button
-                  onClick={() => toggleSeleccionConSubarbol(nodo, true)}
-                  className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-emerald-300 border border-slate-800"
-                  title="Marcar o desmarcar esta actividad y todas sus subramas"
-                >
-                  + Subárbol
-                </button>
-              )}
-
-              {descargadoExacto && (
-                <CheckCircleIcon
-                  className="w-4 h-4 text-emerald-400"
-                  title={`SCIAN ${nodo.codigo} descargado para la locación activa`}
-                />
-              )}
-
-              <button
-                onClick={() => handleDescargarNodoIndividual(nodo)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white font-mono text-[11px] border border-slate-700 transition"
-              >
-                <DownloadIcon className="w-3 h-3" />
-                <span>Descargar</span>
-              </button>
-            </div>
+            {descargado && (
+              <CheckCircleIcon className="w-4 h-4 text-emerald-400 ml-2" />
+            )}
           </div>
         )}
 
@@ -496,114 +251,138 @@ export default function SaicModule({ destinos, setLlavesSaic, onAbrirHud }: Prop
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      {/* Columna Izquierda: Periodos SAIC */}
+      {/* Columna Izquierda: Selección de Periodo Censal */}
       <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 flex flex-col justify-between space-y-4">
         <div className="space-y-3">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              1. Periodos Censales (SAIC)
-            </h3>
-            <button
-              onClick={() => setPeriodosSel(PERIODOS_SAIC_OFICIALES)}
-              className="text-xs text-emerald-400 hover:underline"
-            >
-              Todos
-            </button>
-          </div>
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 border-b border-slate-800 pb-2">
+            1. Periodo Censal SAIC
+          </h3>
+          <p className="text-[11px] text-slate-400">
+            Selecciona el periodo censal. Cada periodo gestiona su propio catálogo de claves SCIAN en SQLite.
+          </p>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            {PERIODOS_SAIC_OFICIALES.map((anio) => {
-              const checked = periodosSel.includes(anio);
-              const descargadoExacto = estaPeriodoSaicDescargado(anio);
+          <div className="space-y-2">
+            {PERIODOS_SAIC.map((anio) => {
+              const activo = periodoActivo === anio;
               return (
-                <label
+                <button
                   key={anio}
-                  className={`flex items-center justify-between p-3 rounded-lg border cursor-pointer ${
-                    checked
-                      ? "bg-emerald-600/20 border-emerald-500 text-white"
-                      : "bg-[#0B0F17] border-slate-800 text-slate-400"
+                  onClick={() => setPeriodoActivo(anio)}
+                  className={`w-full flex items-center justify-between p-3 rounded-lg border text-xs transition ${
+                    activo
+                      ? "bg-emerald-600/20 border-emerald-500 text-white font-bold"
+                      : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
                   }`}
                 >
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setPeriodosSel((prev) =>
-                          checked ? prev.filter((a) => a !== anio) : [...prev, anio]
-                        )
-                      }
-                    />
-                    <span className="font-mono font-bold text-sm">{anio}</span>
-                  </div>
-                  {descargadoExacto && (
-                    <CheckCircleIcon className="w-4 h-4 text-emerald-400" />
-                  )}
-                </label>
+                  <span className="font-mono">Censo Económico {anio}</span>
+                  <span className="text-[10px] font-mono text-emerald-400">
+                    {activo ? "Activo" : "Seleccionar →"}
+                  </span>
+                </button>
               );
             })}
           </div>
         </div>
 
         <button
-          onClick={handleDescargarSeleccion}
-          disabled={scianSel.length === 0 || periodosSel.length === 0 || destinos.length === 0}
-          className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold rounded-lg text-xs shadow-lg transition flex items-center justify-center gap-2"
+          onClick={handleDescargarDatosEconomicos}
+          disabled={scianSel.length === 0 || destinos.length === 0}
+          className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white font-semibold rounded-lg text-xs shadow transition flex items-center justify-center gap-2"
         >
           <DownloadIcon className="w-4 h-4" />
           <span>
-            Descargar Selección SAIC ({destinos.length} loc. × {scianSel.length} SCIAN)
+            Descargar Datos SAIC {periodoActivo} ({scianSel.length} claves)
           </span>
         </button>
       </div>
 
-      {/* Columna Derecha: Árbol SCIAN Desglosable */}
+      {/* Columna Derecha: Sugerencia de Descarga de Claves SCIAN a SQLite o Árbol Cargado */}
       <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
-          <div>
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              2. Desglose Jerárquico de Actividades Económicas (SCIAN 2 a 6 dígitos)
+        {errorApi && (
+          <div className="p-3 rounded bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-mono">
+            {errorApi}
+          </div>
+        )}
+
+        {catalogoPeriodo.length === 0 ? (
+          /* ESTADO 1: EL PERIODO NO TIENE CLAVES EN SQLITE -> SUGERIR DESCARGARLAS DE LA API */
+          <div className="py-14 px-6 text-center space-y-4">
+            <span className="px-3 py-1 rounded-full text-[11px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              Catálogo SCIAN {periodoActivo} no encontrado en SQLite
+            </span>
+            <h3 className="text-base font-bold text-white">
+              Descargar Claves de Actividades Económicas (Periodo {periodoActivo})
             </h3>
-            <p className="text-[11px] text-slate-400">
-              Despliega cada sector para desglosar Subsectores, Ramas, Subramas y Clases de actividad.
+            <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
+              Antes de listar o sugerir actividades económicas para el periodo{" "}
+              <strong className="text-white">{periodoActivo}</strong>, es necesario consultar la API del INEGI y guardar el catálogo completo de claves SCIAN en la tabla{" "}
+              <code className="text-emerald-400">cat_scian</code> de tu base de datos local.
             </p>
+            <button
+              onClick={handleDescargarClavesDePeriodo}
+              disabled={sincronizandoClaves}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold rounded-lg text-xs shadow transition"
+            >
+              <DownloadIcon className="w-4 h-4" />
+              <span>
+                {sincronizandoClaves
+                  ? `Consultando API INEGI y guardando SCIAN ${periodoActivo}...`
+                  : `Descargar Claves SCIAN ${periodoActivo} a la Base de Datos`}
+              </span>
+            </button>
           </div>
+        ) : (
+          /* ESTADO 2: CLAVES YA GUARDADAS EN SQLITE PARA ESTE PERIODO -> MOSTRAR ÁRBOL */
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                  2. Actividades Económicas del Periodo {periodoActivo} ({catalogoPeriodo.length} claves en BD)
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Leídas desde la tabla <code className="text-emerald-400">cat_scian</code>. Seleccionar un nodo padre marca o desmarca automáticamente a todos sus hijos.
+                </p>
+              </div>
 
-          <div className="flex flex-wrap gap-1">
-            {[
-              { n: 0, label: "Árbol Completo" },
-              { n: 2, label: "Sectores (2d)" },
-              { n: 3, label: "Subsectores (3d)" },
-              { n: 4, label: "Ramas (4d)" },
-              { n: 5, label: "Subramas (5d)" },
-              { n: 6, label: "Clases (6d)" },
-            ].map((b) => (
               <button
-                key={b.n}
-                onClick={() => setNivelFiltro(b.n)}
-                className={`px-2 py-1 rounded text-[10px] font-mono border transition ${
-                  nivelFiltro === b.n
-                    ? "bg-emerald-600 text-white border-emerald-500"
-                    : "bg-[#0B0F17] text-slate-400 border-slate-800 hover:text-slate-200"
-                }`}
+                onClick={handleDescargarClavesDePeriodo}
+                disabled={sincronizandoClaves}
+                className="text-[11px] font-mono text-emerald-400 hover:underline"
               >
-                {b.label}
+                ↻ Actualizar catálogo {periodoActivo}
               </button>
-            ))}
-          </div>
-        </div>
+            </div>
 
-        <input
-          type="text"
-          value={busqueda}
-          onChange={(e) => setBusqueda(e.target.value)}
-          placeholder="Buscar por clave SCIAN (ej. 311, 311811) o nombre de actividad..."
-          className="w-full bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-        />
+            <div className="flex items-center justify-between gap-3">
+              <input
+                type="text"
+                value={busqueda}
+                onChange={(e) => setBusqueda(e.target.value)}
+                placeholder={`Filtrar clave o descripción en SCIAN ${periodoActivo}...`}
+                className="flex-1 bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-slate-100"
+              />
+              <div className="flex gap-1">
+                {[0, 2, 3, 4, 5, 6].map((n) => (
+                  <button
+                    key={n}
+                    onClick={() => setNivelFiltro(n)}
+                    className={`px-2 py-1 rounded text-[10px] font-mono border ${
+                      nivelFiltro === n
+                        ? "bg-emerald-600 text-white border-emerald-500"
+                        : "bg-[#0B0F17] text-slate-400 border-slate-800"
+                    }`}
+                  >
+                    {n === 0 ? "Todos" : `${n}d`}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-        <div className="max-h-72 overflow-y-auto pr-1">
-          {ARBOL_SCIAN_JERARQUICO.map((nodo) => renderNodo(nodo, 0))}
-        </div>
+            <div className="max-h-80 overflow-y-auto pr-1">
+              {arbolScian.map((nodo) => renderNodo(nodo, 0))}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
