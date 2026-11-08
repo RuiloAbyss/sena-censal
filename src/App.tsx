@@ -7,6 +7,7 @@ import CpvModule from "./components/CpvModule";
 import SaicModule from "./components/SaicModule";
 import QueryBuilderModule from "./components/QueryBuilderModule";
 import QueueHud from "./components/QueueHud";
+import ConfigModule from "./components/ConfigModule";
 import { DestinoGeo, EntidadGeo, EstadoHUD, MunicipioGeo } from "./types";
 
 export default function App() {
@@ -173,6 +174,8 @@ export default function App() {
             </div>
           ) : vistaActiva === "CONSULTA" ? (
             <QueryBuilderModule destinosActivos={destinosResueltos} entidades={entidades} />
+          ) : vistaActiva === "CONFIGURACION" ? (
+            <ConfigModule />
           ) : (
             <div className="max-w-xl mx-auto mt-20 text-center text-slate-500">
               Módulo en Desarrollo

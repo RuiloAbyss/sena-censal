@@ -1,7 +1,8 @@
-use crate::config::obtener_token_inegi_interno;
+use crate::config::obtener_token_inegi;
 use crate::db::{DestinoGeo, RegistroCPV};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,14 +18,15 @@ pub struct SolicitudDescargaCPV {
     pub periodos_filtro: Vec<i32>,
 }
 
-/// Descarga las observaciones reales de la API del INEGI usando el token gestionado internamente
 pub async fn descargar_cpv_real_por_destino(
+    db_path: &PathBuf,
     destino: &DestinoGeo,
     indicador: &IndicadorMetaCPV,
     periodos_filtro: &[i32],
 ) -> Result<Vec<RegistroCPV>, String> {
-    let token = obtener_token_inegi_interno();
+    let token = obtener_token_inegi(db_path)?;
 
+    // Sintaxis oficial BISE 2.0 con reciente = false para traer toda la serie censal
     let url = format!(
         "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/false/BISE/2.0/{}?type=json",
         indicador.id, destino.cvegeo, token
@@ -32,12 +34,12 @@ pub async fn descargar_cpv_real_por_destino(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
         .map_err(|e| e.to_string())?;
 
     let resp = client
         .get(&url)
-        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .header("Accept", "application/json")
         .send()
         .await
@@ -54,7 +56,7 @@ pub async fn descargar_cpv_real_por_destino(
 
     let body = resp.text().await.map_err(|e| e.to_string())?;
     let parsed: Value = serde_json::from_str(&body)
-        .map_err(|_| format!("Respuesta no válida del INEGI para {}", destino.cvegeo))?;
+        .map_err(|_| format!("Respuesta JSON inválida del INEGI en {}", destino.cvegeo))?;
 
     let mut resultados = Vec::new();
     if let Some(series) = parsed.get("Series").and_then(|s| s.as_array()) {

@@ -93,7 +93,6 @@ fn obtener_municipios_locales(
     db::leer_municipios_por_entidad_db(&state.db_path, &cve_ent).map_err(|e| e.to_string())
 }
 
-/// Lee desde la tabla `cat_scian` de SQLite las claves económicas guardadas para ese periodo
 #[tauri::command]
 fn obtener_catalogo_scian_local(
     periodo: i32,
@@ -102,7 +101,6 @@ fn obtener_catalogo_scian_local(
     db::leer_catalogo_scian_por_periodo_db(&state.db_path, periodo).map_err(|e| e.to_string())
 }
 
-/// Consulta a la API del INEGI todas las claves SCIAN del periodo solicitado y las guarda en la tabla `cat_scian`
 #[tauri::command]
 async fn sincronizar_catalogo_scian_periodo(
     periodo: i32,
@@ -129,7 +127,8 @@ async fn sincronizar_catalogo_scian_periodo(
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
     emitir_hud(&app, &state.db_path, &state.tareas);
 
-    match saic::descargar_catalogo_scian_api_por_periodo(periodo).await {
+    let db_path_clone = state.db_path.clone();
+    match saic::descargar_catalogo_scian_api_por_periodo(&db_path_clone, periodo).await {
         Ok(items) => {
             let total = items.len();
             mod_tarea(&state.tareas, id, |t| {
@@ -309,7 +308,7 @@ async fn encolar_descarga_cpv(
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
-                match cpv::descargar_cpv_real_por_destino(dest, ind, &solicitud.periodos_filtro)
+                match cpv::descargar_cpv_real_por_destino(&db_path, dest, ind, &solicitud.periodos_filtro)
                     .await
                 {
                     Ok(mut filas) => recolectados.append(&mut filas),
@@ -398,7 +397,7 @@ async fn encolar_descarga_saic(
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
-                match saic::descargar_saic_real_por_destino(dest, act, &solicitud.periodos_filtro)
+                match saic::descargar_saic_real_por_destino(&db_path, dest, act, &solicitud.periodos_filtro)
                     .await
                 {
                     Ok(mut filas) => recolectados.append(&mut filas),
@@ -485,6 +484,69 @@ fn limpiar_colas_completadas(app: AppHandle, state: State<'_, AppState>) -> Resu
     Ok(())
 }
 
+#[tauri::command]
+fn obtener_token_config(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(db::leer_config_db(&state.db_path, "inegi_token").unwrap_or_default())
+}
+
+#[tauri::command]
+fn guardar_token_config(token: String, state: State<'_, AppState>) -> Result<(), String> {
+    db::guardar_config_db(&state.db_path, "inegi_token", token.trim()).map_err(|e| e.to_string())
+}
+
+/// Prueba el token contra la URL exacta que compartiste (INDICATOR/5300000018/es/00/true/BISE/2.0/{token}?type=json)
+#[tauri::command]
+async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
+    let token_limpio = token.trim();
+    if token_limpio.is_empty() {
+        return Err("El token está vacío.".into());
+    }
+
+    let url = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/5300000018/es/00/true/BISE/2.0/{}?type=json",
+        token_limpio
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Error de red al conectar con BISE-INEGI: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("El servidor devolvió HTTP {}", resp.status()));
+    }
+
+    let txt = resp.text().await.map_err(|e| e.to_string())?;
+    let val: serde_json::Value =
+        serde_json::from_str(&txt).map_err(|_| format!("Respuesta inválida: {}", txt))?;
+
+    if let Some(obs) = val
+        .get("Series")
+        .and_then(|s| s.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("OBSERVATIONS"))
+        .and_then(|o| o.as_array())
+        .and_then(|a| a.first())
+    {
+        let per = obs.get("TIME_PERIOD").and_then(|p| p.as_str()).unwrap_or("");
+        let v = obs.get("OBS_VALUE").and_then(|v| v.as_str()).unwrap_or("");
+        return Ok(format!(
+            "Conexión exitosa con BISE 2.0 • Indicador 5300000018 (Periodo {}: Valor {})",
+            per, v
+        ));
+    }
+
+    Err(format!("El token no devolvió la serie esperada. Respuesta: {}", txt))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -510,7 +572,10 @@ pub fn run() {
             encolar_descarga_saic,
             ejecutar_consulta_analitica,
             obtener_estado_hud,
-            limpiar_colas_completadas
+            limpiar_colas_completadas,
+            obtener_token_config,
+            guardar_token_config,
+            probar_token_inegi_cmd
         ])
         .run(tauri::generate_context!())
         .expect("Error ejecutando SENA-Censal");

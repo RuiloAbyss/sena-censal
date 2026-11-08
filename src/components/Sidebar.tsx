@@ -19,7 +19,7 @@ export default function Sidebar({
   { id: "DESCARGAR", titulo: "1. Descargar Datos", sub: "API INEGI • CPV & SAIC", activo: true },
   { id: "CONSULTA", titulo: "2. Construir Consulta", sub: "CAGR, LQ, Shift-Share", activo: true },
   { id: "RESULTADOS", titulo: "3. Resultados", sub: "Tabulados y Gráficas", activo: false },
-  { id: "CONFIGURACION", titulo: "4. Configuración", sub: "Parámetros y Caché", activo: false },
+  { id: "CONFIGURACION", titulo: "4. Configuración", sub: "Token BISE y Base Local", activo: true },
 ];
 
   return (

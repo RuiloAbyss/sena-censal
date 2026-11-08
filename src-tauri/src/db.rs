@@ -29,7 +29,6 @@ pub struct DestinoGeo {
     pub nomgeo: String,
 }
 
-/// Clave económica descargada de la API del INEGI y almacenada en SQLite por periodo censal
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemCatalogoScian {
     pub periodo: i32,
@@ -140,10 +139,13 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
     )?;
 
     let esquema_valido: bool = conn
-        .prepare("SELECT periodo, codigo_scian, codigo_padre, indicador_id FROM cat_scian LIMIT 1")
+        .prepare("SELECT periodo, codigo_scian FROM cat_scian LIMIT 1")
         .is_ok()
         && conn
             .prepare("SELECT cvegeo, codigo_scian, periodo, valor FROM saic_economia LIMIT 1")
+            .is_ok()
+        && conn
+            .prepare("SELECT clave, valor FROM sys_config LIMIT 1")
             .is_ok();
 
     if !esquema_valido {
@@ -151,12 +153,20 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             "
             DROP TABLE IF EXISTS saic_economia;
             DROP TABLE IF EXISTS cat_scian;
+            DROP TABLE IF EXISTS sys_config;
             ",
         )?;
     }
 
     conn.execute_batch(
         "
+        -- Tabla de configuración y credenciales gestionadas 100% por el sistema
+        CREATE TABLE IF NOT EXISTS sys_config (
+            clave TEXT PRIMARY KEY,
+            valor TEXT NOT NULL,
+            fecha_actualizacion DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS cat_entidades (
             cve_ent TEXT PRIMARY KEY,
             nomgeo TEXT NOT NULL,
@@ -175,7 +185,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             FOREIGN KEY(cve_ent) REFERENCES cat_entidades(cve_ent)
         );
 
-        -- Tabla propia para las claves económicas SCIAN descargadas por PERIODO desde la API del INEGI
         CREATE TABLE IF NOT EXISTS cat_scian (
             periodo INTEGER NOT NULL,
             codigo_scian TEXT NOT NULL,
@@ -229,6 +238,30 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+// === GESTIÓN INTERNA DEL UUID / TOKEN EN SQLITE ===
+
+pub fn leer_config_db(db_path: &PathBuf, clave: &str) -> Option<String> {
+    if let Ok(conn) = Connection::open(db_path) {
+        let mut stmt = conn.prepare("SELECT valor FROM sys_config WHERE clave = ?1").ok()?;
+        let res: Result<String> = stmt.query_row(params![clave], |r| r.get(0));
+        res.ok()
+    } else {
+        None
+    }
+}
+
+pub fn guardar_config_db(db_path: &PathBuf, clave: &str, valor: &str) -> Result<()> {
+    let conn = Connection::open(db_path)?;
+    conn.execute(
+        "INSERT INTO sys_config (clave, valor, fecha_actualizacion) VALUES (?1, ?2, CURRENT_TIMESTAMP)
+         ON CONFLICT(clave) DO UPDATE SET valor = excluded.valor, fecha_actualizacion = CURRENT_TIMESTAMP",
+        params![clave, valor],
+    )?;
+    Ok(())
+}
+
+// === CATÁLOGOS Y OBSERVACIONES ===
+
 pub fn guardar_entidades_db(db_path: &PathBuf, entidades: &[EntidadGeo]) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
     let tx = conn.transaction()?;
@@ -270,7 +303,6 @@ pub fn guardar_municipios_db(db_path: &PathBuf, municipios: &[MunicipioGeo]) -> 
     Ok(municipios.len())
 }
 
-/// Guarda en SQLite todas las claves SCIAN descargadas de la API para un periodo específico
 pub fn guardar_catalogo_scian_db(db_path: &PathBuf, items: &[ItemCatalogoScian]) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -297,7 +329,6 @@ pub fn guardar_catalogo_scian_db(db_path: &PathBuf, items: &[ItemCatalogoScian])
     Ok(items.len())
 }
 
-/// Lee desde SQLite las claves SCIAN guardadas para un periodo censal
 pub fn leer_catalogo_scian_por_periodo_db(
     db_path: &PathBuf,
     periodo: i32,
