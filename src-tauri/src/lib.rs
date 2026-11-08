@@ -1,11 +1,15 @@
+pub mod config;
 pub mod cpv;
 pub mod db;
 pub mod geo;
 pub mod saic;
 
-use cpv::{SerieDescubiertaCPV, SolicitudDescargaCPV};
-use db::{EntidadGeo, MunicipioGeo, ResumenBD};
-use saic::{SerieDescubiertaSAIC, SolicitudDescargaSAIC};
+use cpv::SolicitudDescargaCPV;
+use db::{
+    EntidadGeo, EstadoDescargas, MunicipioGeo, ParametrosConsultaAnalitica,
+    ResultadoConsultaAnalitica, ResumenBD,
+};
+use saic::SolicitudDescargaSAIC;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +36,7 @@ pub struct TareaCola {
 pub struct EstadoHUD {
     pub tareas: Vec<TareaCola>,
     pub resumen_bd: ResumenBD,
+    pub descargas: EstadoDescargas,
 }
 
 pub struct AppState {
@@ -48,11 +53,16 @@ fn emitir_hud(app: &AppHandle, db_path: &PathBuf, tareas: &Arc<Mutex<Vec<TareaCo
         registros_saic: 0,
         confidenciales_saic: 0,
     });
+    let descargas = db::obtener_estado_descargas_db(db_path).unwrap_or(EstadoDescargas {
+        llaves_cpv: vec![],
+        llaves_saic: vec![],
+    });
     let _ = app.emit(
         "hud:queue_update",
         EstadoHUD {
             tareas: lista,
             resumen_bd: resumen,
+            descargas,
         },
     );
 }
@@ -68,13 +78,11 @@ where
     }
 }
 
-/// Lee las entidades guardadas en la tabla SQLite `cat_entidades`
 #[tauri::command]
 fn obtener_entidades_locales(state: State<'_, AppState>) -> Result<Vec<EntidadGeo>, String> {
     db::leer_entidades_db(&state.db_path).map_err(|e| e.to_string())
 }
 
-/// Lee los municipios guardados en la tabla SQLite `cat_municipios` para una entidad
 #[tauri::command]
 fn obtener_municipios_locales(
     cve_ent: String,
@@ -83,7 +91,6 @@ fn obtener_municipios_locales(
     db::leer_municipios_por_entidad_db(&state.db_path, &cve_ent).map_err(|e| e.to_string())
 }
 
-/// Descarga desde GAIA-INEGI las 32 entidades y todos los municipios de cada estado y los graba en sus tablas propias
 #[tauri::command]
 async fn sincronizar_catalogo_geo_inegi(
     app: AppHandle,
@@ -109,7 +116,6 @@ async fn sincronizar_catalogo_geo_inegi(
     emitir_hud(&app, &db_path, &tareas_arc);
 
     tokio::spawn(async move {
-        // 1. Descargar las 32 entidades federativas reales del INEGI
         match geo::descargar_entidades_wscatgeo().await {
             Ok(entidades) => {
                 if let Err(e) = db::guardar_entidades_db(&db_path, &entidades) {
@@ -124,7 +130,6 @@ async fn sincronizar_catalogo_geo_inegi(
                 let total_ent = entidades.len().max(1);
                 let mut todos_los_municipios = Vec::new();
 
-                // 2. Descargar los municipios estado por estado desde /wscatgeo/v2/mgem/{cve_ent}
                 for (idx, ent) in entidades.iter().enumerate() {
                     let pct = (((idx + 1) as f64 / total_ent as f64) * 100.0) as u8;
                     mod_tarea(&tareas_arc, id, |t| {
@@ -138,24 +143,18 @@ async fn sincronizar_catalogo_geo_inegi(
                     });
                     emitir_hud(&app, &db_path, &tareas_arc);
 
-                    match geo::descargar_municipios_por_estado_wscatgeo(&ent.cve_ent).await {
-                        Ok(mut muns) => {
-                            todos_los_municipios.append(&mut muns);
-                        }
-                        Err(err) => {
-                            mod_tarea(&tareas_arc, id, |t| {
-                                t.mensaje = format!("Aviso en {}: {}", ent.cve_ent, err);
-                            });
-                        }
+                    if let Ok(mut muns) =
+                        geo::descargar_municipios_por_estado_wscatgeo(&ent.cve_ent).await
+                    {
+                        todos_los_municipios.append(&mut muns);
                     }
                 }
 
-                // 3. Guardar todos los municipios en la tabla `cat_municipios` por bloques
                 let total_muns = todos_los_municipios.len();
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "INSERTANDO_SQLITE".into();
                     t.total_registros = total_muns;
-                    t.mensaje = format!("Grabando {} municipios en tabla cat_municipios...", total_muns);
+                    t.mensaje = format!("Grabando {} municipios en SQLite...", total_muns);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
@@ -190,7 +189,7 @@ async fn sincronizar_catalogo_geo_inegi(
             Err(err) => {
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "ERROR".into();
-                    t.mensaje = err.clone();
+                    t.mensaje = err;
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
             }
@@ -201,33 +200,11 @@ async fn sincronizar_catalogo_geo_inegi(
 }
 
 #[tauri::command]
-async fn consultar_metadatos_indicador_cpv(
-    indicador_id: String,
-    token: String,
-) -> Result<SerieDescubiertaCPV, String> {
-    cpv::inspeccionar_indicador_cpv_inegi(&indicador_id, &token).await
-}
-
-#[tauri::command]
-async fn consultar_metadatos_indicador_saic(
-    indicador_id: String,
-    codigo_scian: String,
-    banco: String,
-    token: String,
-) -> Result<SerieDescubiertaSAIC, String> {
-    saic::inspeccionar_indicador_saic_inegi(&indicador_id, &codigo_scian, &banco, &token).await
-}
-
-#[tauri::command]
 async fn encolar_descarga_cpv(
     solicitud: SolicitudDescargaCPV,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
-    if solicitud.token.trim().is_empty() {
-        return Err("Se requiere un Token válido de la API de Indicadores del INEGI.".into());
-    }
-
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
     let total_pasos = (solicitud.destinos.len() * solicitud.indicadores.len()).max(1);
 
@@ -235,17 +212,17 @@ async fn encolar_descarga_cpv(
         id,
         fuente: "CPV".into(),
         titulo: format!(
-            "CPV Real ({} ind.) • Periodos: {:?}",
+            "CPV ({} indicadores) • Periodos: {:?}",
             solicitud.indicadores.len(),
             solicitud.periodos_filtro
         ),
-        detalle_geo: format!("{} unidades geoestadísticas", solicitud.destinos.len()),
+        detalle_geo: format!("{} unidades territoriales", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 0,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Iniciando peticiones HTTP a BISE-INEGI...".into(),
+        mensaje: "Descargando series del Censo de Población y Vivienda...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -264,17 +241,12 @@ async fn encolar_descarga_cpv(
                 let pct = ((paso_actual as f64 / total_pasos as f64) * 100.0) as u8;
                 mod_tarea(&tareas_arc, id, |t| {
                     t.progreso_descarga = pct;
-                    t.mensaje = format!("GET INEGI BISE: {} en {} ({})...", ind.id, dest.nomgeo, dest.cvegeo);
+                    t.mensaje = format!("Descargando {} de {}...", ind.descripcion, dest.nomgeo);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
-                match cpv::descargar_cpv_real_por_destino(
-                    dest,
-                    ind,
-                    &solicitud.periodos_filtro,
-                    &solicitud.token,
-                )
-                .await
+                match cpv::descargar_cpv_real_por_destino(dest, ind, &solicitud.periodos_filtro)
+                    .await
                 {
                     Ok(mut filas) => recolectados.append(&mut filas),
                     Err(e) => ultimo_error = e,
@@ -285,10 +257,7 @@ async fn encolar_descarga_cpv(
         if recolectados.is_empty() {
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
-                t.mensaje = format!(
-                    "INEGI no devolvió observaciones para la consulta. Detalle: {}",
-                    ultimo_error
-                );
+                t.mensaje = format!("No se obtuvieron registros: {}", ultimo_error);
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;
@@ -316,7 +285,7 @@ async fn encolar_descarga_cpv(
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "COMPLETADO".into();
             t.progreso_insercion = 100;
-            t.mensaje = format!("{} observaciones reales CPV guardadas en SQLite.", insertados);
+            t.mensaje = format!("{} registros CPV guardados en SQLite.", insertados);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
     });
@@ -330,10 +299,6 @@ async fn encolar_descarga_saic(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
-    if solicitud.token.trim().is_empty() {
-        return Err("Se requiere un Token válido de la API de Indicadores del INEGI.".into());
-    }
-
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
     let total_pasos = (solicitud.destinos.len() * solicitud.series.len()).max(1);
 
@@ -341,17 +306,17 @@ async fn encolar_descarga_saic(
         id,
         fuente: "SAIC".into(),
         titulo: format!(
-            "SAIC Real ({} series) • Periodos: {:?}",
+            "SAIC ({} claves SCIAN) • Periodos: {:?}",
             solicitud.series.len(),
             solicitud.periodos_filtro
         ),
-        detalle_geo: format!("{} unidades geoestadísticas", solicitud.destinos.len()),
+        detalle_geo: format!("{} unidades territoriales", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 0,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Iniciando peticiones HTTP a BIE-BISE INEGI...".into(),
+        mensaje: "Descargando actividades económicas SAIC...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -371,8 +336,8 @@ async fn encolar_descarga_saic(
                 mod_tarea(&tareas_arc, id, |t| {
                     t.progreso_descarga = pct;
                     t.mensaje = format!(
-                        "GET INEGI {}: Ind. {} en {}...",
-                        serie.banco, serie.indicador_id, dest.nomgeo
+                        "Descargando SCIAN {} en {}...",
+                        serie.codigo_scian, dest.nomgeo
                     );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
@@ -381,7 +346,6 @@ async fn encolar_descarga_saic(
                     dest,
                     serie,
                     &solicitud.periodos_filtro,
-                    &solicitud.token,
                 )
                 .await
                 {
@@ -394,10 +358,7 @@ async fn encolar_descarga_saic(
         if recolectados.is_empty() {
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
-                t.mensaje = format!(
-                    "INEGI no devolvió observaciones económicas. Detalle: {}",
-                    ultimo_error
-                );
+                t.mensaje = format!("No se obtuvieron registros SAIC: {}", ultimo_error);
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;
@@ -425,7 +386,7 @@ async fn encolar_descarga_saic(
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "COMPLETADO".into();
             t.progreso_insercion = 100;
-            t.mensaje = format!("{} observaciones reales SAIC guardadas en SQLite.", insertados);
+            t.mensaje = format!("{} registros SAIC guardados en SQLite.", insertados);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
     });
@@ -434,10 +395,23 @@ async fn encolar_descarga_saic(
 }
 
 #[tauri::command]
+fn ejecutar_consulta_analitica(
+    parametros: ParametrosConsultaAnalitica,
+    state: State<'_, AppState>,
+) -> Result<ResultadoConsultaAnalitica, String> {
+    db::ejecutar_consulta_analitica_db(&state.db_path, parametros).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn obtener_estado_hud(state: State<'_, AppState>) -> Result<EstadoHUD, String> {
     let tareas = state.tareas.lock().map_err(|e| e.to_string())?.clone();
     let resumen_bd = db::obtener_resumen_bd(&state.db_path).map_err(|e| e.to_string())?;
-    Ok(EstadoHUD { tareas, resumen_bd })
+    let descargas = db::obtener_estado_descargas_db(&state.db_path).map_err(|e| e.to_string())?;
+    Ok(EstadoHUD {
+        tareas,
+        resumen_bd,
+        descargas,
+    })
 }
 
 #[tauri::command]
@@ -456,7 +430,6 @@ pub fn run() {
         .setup(|app| {
             let app_dir = app.path().app_data_dir().expect("Error obteniendo app_data_dir");
             let db_path = app_dir.join("sena_censal_real.db");
-            println!(">>> Base de datos SQLite ubicada en: {:?}", db_path);
             db::init_db(&db_path).expect("Error inicializando SQLite");
 
             app.manage(AppState {
@@ -469,10 +442,9 @@ pub fn run() {
             obtener_entidades_locales,
             obtener_municipios_locales,
             sincronizar_catalogo_geo_inegi,
-            consultar_metadatos_indicador_cpv,
-            consultar_metadatos_indicador_saic,
             encolar_descarga_cpv,
             encolar_descarga_saic,
+            ejecutar_consulta_analitica,
             obtener_estado_hud,
             limpiar_colas_completadas
         ])

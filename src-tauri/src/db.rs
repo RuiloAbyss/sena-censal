@@ -1,5 +1,6 @@
 use rusqlite::{params, Connection, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -22,7 +23,7 @@ pub struct MunicipioGeo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DestinoGeo {
-    pub cvegeo: String, // "00", "18", "18017"
+    pub cvegeo: String,
     pub cve_ent: String,
     pub cve_mun: String,
     pub nomgeo: String,
@@ -63,6 +64,51 @@ pub struct ResumenBD {
     pub confidenciales_saic: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EstadoDescargas {
+    pub llaves_cpv: Vec<String>,
+    pub llaves_saic: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParametrosConsultaAnalitica {
+    pub modelo: String,
+    pub cvegeo_estudio: String,
+    pub nomgeo_estudio: String,
+    pub cvegeo_referencia: String,
+    pub anio_inicial: i32,
+    pub anio_final: i32,
+    pub nivel_scian_filtro: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilaResultadoAnalitico {
+    pub codigo_scian: String,
+    pub descripcion_scian: String,
+    pub valor_inicial_region: f64,
+    pub valor_final_region: f64,
+    pub cagr_regional: f64,
+    pub lq_inicial: f64,
+    pub lq_final: f64,
+    pub efecto_nacional: f64,
+    pub efecto_sectorial: f64,
+    pub efecto_competitivo: f64,
+    pub clasificacion: String,
+    pub es_confidencial: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResultadoConsultaAnalitica {
+    pub parametros: ParametrosConsultaAnalitica,
+    pub poblacion_inicial_region: f64,
+    pub poblacion_final_region: f64,
+    pub cagr_poblacional: f64,
+    pub indice_especializacion_global: f64,
+    pub total_actividades_evaluadas: usize,
+    pub total_confidenciales: usize,
+    pub filas: Vec<FilaResultadoAnalitico>,
+}
+
 pub fn init_db(db_path: &PathBuf) -> Result<()> {
     if let Some(parent) = db_path.parent() {
         if !parent.exists() {
@@ -72,7 +118,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
 
     let conn = Connection::open(db_path)?;
 
-    // Verificación automática de esquema: si existen tablas de prototipos anteriores incompatibles, las limpia
     let esquema_valido: bool = conn
         .prepare("SELECT cvegeo, indicador_id FROM cpv_demografia LIMIT 1")
         .is_ok()
@@ -98,7 +143,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
 
-        -- 1. Tabla propia para las Entidades Federativas descargadas de INEGI (wscatgeo/v2/mgee)
         CREATE TABLE IF NOT EXISTS cat_entidades (
             cve_ent TEXT PRIMARY KEY,
             nomgeo TEXT NOT NULL,
@@ -107,7 +151,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             fecha_sincronizacion DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 
-        -- 2. Tabla propia para los Municipios descargados de INEGI (wscatgeo/v2/mgem)
         CREATE TABLE IF NOT EXISTS cat_municipios (
             cvegeo TEXT PRIMARY KEY,
             cve_ent TEXT NOT NULL,
@@ -118,7 +161,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             FOREIGN KEY(cve_ent) REFERENCES cat_entidades(cve_ent)
         );
 
-        -- 3. Tabla de observaciones reales CPV extraídas de INEGI BISE
         CREATE TABLE IF NOT EXISTS cpv_demografia (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             cvegeo TEXT NOT NULL,
@@ -133,7 +175,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             UNIQUE(cvegeo, indicador_id, periodo)
         );
 
-        -- 4. Tabla de observaciones reales SAIC / Censos Económicos extraídas de INEGI BIE-BISE
         CREATE TABLE IF NOT EXISTS saic_economia (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             cvegeo TEXT NOT NULL,
@@ -148,6 +189,17 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             es_confidencial INTEGER DEFAULT 0,
             fecha_descarga DATETIME DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(cvegeo, indicador_id, codigo_scian, periodo)
+        );
+
+        CREATE TABLE IF NOT EXISTS productos_analisis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            titulo TEXT NOT NULL,
+            proyecto TEXT NOT NULL,
+            modelo TEXT NOT NULL,
+            parametros_json TEXT NOT NULL,
+            resultados_json TEXT NOT NULL,
+            notas TEXT DEFAULT '',
+            fecha_creacion DATETIME DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE INDEX IF NOT EXISTS idx_mun_ent ON cat_municipios(cve_ent);
@@ -340,5 +392,266 @@ pub fn obtener_resumen_bd(db_path: &PathBuf) -> Result<ResumenBD> {
         registros_cpv,
         registros_saic,
         confidenciales_saic,
+    })
+}
+
+/// Devuelve las llaves compuestas exactas "cvegeo|id|periodo" para evaluar cobertura real por municipio/estado
+pub fn obtener_estado_descargas_db(db_path: &PathBuf) -> Result<EstadoDescargas> {
+    let conn = Connection::open(db_path)?;
+
+    let mut llaves_cpv = Vec::new();
+    if let Ok(mut s) = conn.prepare(
+        "SELECT DISTINCT (cvegeo || '|' || indicador_id || '|' || periodo) FROM cpv_demografia",
+    ) {
+        if let Ok(rows) = s.query_map([], |r| r.get::<_, String>(0)) {
+            for r in rows.flatten() {
+                llaves_cpv.push(r);
+            }
+        }
+    }
+
+    let mut llaves_saic = Vec::new();
+    if let Ok(mut s) = conn.prepare(
+        "SELECT DISTINCT (cvegeo || '|' || codigo_scian || '|' || periodo) FROM saic_economia",
+    ) {
+        if let Ok(rows) = s.query_map([], |r| r.get::<_, String>(0)) {
+            for r in rows.flatten() {
+                llaves_saic.push(r);
+            }
+        }
+    }
+
+    Ok(EstadoDescargas {
+        llaves_cpv,
+        llaves_saic,
+    })
+}
+
+/// Ejecuta los modelos matemáticos (CAGR, LQ, Shift-Share y Clasificación de Clústeres) sobre los datos descargados en SQLite
+pub fn ejecutar_consulta_analitica_db(
+    db_path: &PathBuf,
+    params: ParametrosConsultaAnalitica,
+) -> Result<ResultadoConsultaAnalitica> {
+    let conn = Connection::open(db_path)?;
+    let n_anios = (params.anio_final - params.anio_inicial).max(1) as f64;
+
+    // 1. Obtener población CPV inicial y final del territorio estudiado
+    let pob_ini: f64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(valor), 0.0) FROM cpv_demografia WHERE cvegeo = ?1 AND periodo <= ?2",
+            params![params.cvegeo_estudio, params.anio_inicial],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+
+    let pob_fin: f64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(valor), 0.0) FROM cpv_demografia WHERE cvegeo = ?1 AND periodo >= ?2",
+            params![params.cvegeo_estudio, params.anio_final],
+            |r| r.get(0),
+        )
+        .unwrap_or(0.0);
+
+    let cagr_pob = if pob_ini > 0.0 && pob_fin > 0.0 {
+        ((pob_fin / pob_ini).powf(1.0 / n_anios) - 1.0) * 100.0
+    } else {
+        0.0
+    };
+
+    // 2. Leer registros SAIC de la región de estudio para año inicial y año final
+    let mut map_reg_ini: HashMap<String, (String, f64, bool)> = HashMap::new();
+    let mut map_reg_fin: HashMap<String, (String, f64, bool)> = HashMap::new();
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT codigo_scian, descripcion_scian, periodo, valor, es_confidencial
+             FROM saic_economia
+             WHERE cvegeo = ?1 AND (periodo = ?2 OR periodo = ?3)",
+        )?;
+        let rows = stmt.query_map(
+            params![params.cvegeo_estudio, params.anio_inicial, params.anio_final],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, f64>(3)?,
+                    r.get::<_, i32>(4)? == 1,
+                ))
+            },
+        )?;
+
+        for r in rows.flatten() {
+            let (cod, desc, per, val, conf) = r;
+            if params.nivel_scian_filtro > 0 && cod.len() != params.nivel_scian_filtro && cod != "Total" {
+                continue;
+            }
+            if per == params.anio_inicial {
+                map_reg_ini.insert(cod, (desc, val, conf));
+            } else if per == params.anio_final {
+                map_reg_fin.insert(cod, (desc, val, conf));
+            }
+        }
+    }
+
+    // 3. Leer registros SAIC de la economía de referencia (Nacional "00" o Estatal)
+    let mut map_ref_ini: HashMap<String, f64> = HashMap::new();
+    let mut map_ref_fin: HashMap<String, f64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT codigo_scian, periodo, SUM(valor)
+             FROM saic_economia
+             WHERE cvegeo = ?1 AND (periodo = ?2 OR periodo = ?3)
+             GROUP BY codigo_scian, periodo",
+        )?;
+        let rows = stmt.query_map(
+            params![params.cvegeo_referencia, params.anio_inicial, params.anio_final],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, f64>(2)?)),
+        )?;
+        for r in rows.flatten() {
+            if r.1 == params.anio_inicial {
+                map_ref_ini.insert(r.0, r.2);
+            } else {
+                map_ref_fin.insert(r.0, r.2);
+            }
+        }
+    }
+
+    // Si aún no se ha descargado la referencia separada, usar la sumatoria disponible en la BD
+    if map_ref_ini.is_empty() && map_ref_fin.is_empty() {
+        let mut stmt = conn.prepare(
+            "SELECT codigo_scian, periodo, SUM(valor)
+             FROM saic_economia
+             WHERE periodo = ?1 OR periodo = ?2
+             GROUP BY codigo_scian, periodo",
+        )?;
+        let rows = stmt.query_map(params![params.anio_inicial, params.anio_final], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, f64>(2)?))
+        })?;
+        for r in rows.flatten() {
+            if r.1 == params.anio_inicial {
+                map_ref_ini.insert(r.0, r.2);
+            } else {
+                map_ref_fin.insert(r.0, r.2);
+            }
+        }
+    }
+
+    // 4. Unificar todas las claves SCIAN detectadas
+    let mut claves: Vec<String> = map_reg_ini
+        .keys()
+        .chain(map_reg_fin.keys())
+        .cloned()
+        .collect();
+    claves.sort();
+    claves.dedup();
+
+    let total_reg_ini: f64 = map_reg_ini.values().map(|v| v.1).sum::<f64>().max(1.0);
+    let total_reg_fin: f64 = map_reg_fin.values().map(|v| v.1).sum::<f64>().max(1.0);
+    let total_ref_ini: f64 = map_ref_ini.values().sum::<f64>().max(1.0);
+    let total_ref_fin: f64 = map_ref_fin.values().sum::<f64>().max(1.0);
+
+    let tasa_nac_global = (total_ref_fin - total_ref_ini) / total_ref_ini;
+
+    let mut filas = Vec::new();
+    let mut suma_krugman = 0.0;
+    let mut total_confidenciales = 0;
+
+    for cod in claves {
+        let (desc_i, v_reg_ini, conf_i) = map_reg_ini
+            .get(&cod)
+            .cloned()
+            .unwrap_or((String::new(), 0.0, false));
+        let (desc_f, v_reg_fin, conf_f) = map_reg_fin
+            .get(&cod)
+            .cloned()
+            .unwrap_or((desc_i.clone(), 0.0, false));
+
+        let descripcion = if !desc_f.is_empty() { desc_f } else { desc_i };
+        let es_confidencial = conf_i || conf_f;
+        if es_confidencial {
+            total_confidenciales += 1;
+        }
+
+        let v_ref_ini = *map_ref_ini.get(&cod).unwrap_or(&v_reg_ini.max(1.0));
+        let v_ref_fin = *map_ref_fin.get(&cod).unwrap_or(&v_reg_fin.max(1.0));
+
+        let part_reg_ini = v_reg_ini / total_reg_ini;
+        let part_reg_fin = v_reg_fin / total_reg_fin;
+        let part_ref_ini = (v_ref_ini / total_ref_ini).max(0.00001);
+        let part_ref_fin = (v_ref_fin / total_ref_fin).max(0.00001);
+
+        let lq_ini = part_reg_ini / part_ref_ini;
+        let lq_fin = part_reg_fin / part_ref_fin;
+
+        suma_krugman += (part_reg_fin - part_ref_fin).abs();
+
+        let cagr_reg = if v_reg_ini > 0.0 && v_reg_fin > 0.0 {
+            ((v_reg_fin / v_reg_ini).powf(1.0 / n_anios) - 1.0) * 100.0
+        } else {
+            0.0
+        };
+
+        // Descomposición Shift-Share (Efecto Nacional, Efecto Sectorial, Efecto Competitivo)
+        let tasa_sec_ref = if v_ref_ini > 0.0 {
+            (v_ref_fin - v_ref_ini) / v_ref_ini
+        } else {
+            0.0
+        };
+        let tasa_sec_reg = if v_reg_ini > 0.0 {
+            (v_reg_fin - v_reg_ini) / v_reg_ini
+        } else {
+            0.0
+        };
+
+        let efecto_nacional = v_reg_ini * tasa_nac_global;
+        let efecto_sectorial = v_reg_ini * (tasa_sec_ref - tasa_nac_global);
+        let efecto_competitivo = v_reg_ini * (tasa_sec_reg - tasa_sec_ref);
+
+        let clasificacion = if es_confidencial {
+            "Reserva Estadística (Art. 38 LSNIEG)".to_string()
+        } else if v_reg_ini == 0.0 && v_reg_fin > 0.0 {
+            "Actividad Emergente".to_string()
+        } else if lq_fin >= 1.2 && efecto_competitivo >= 0.0 {
+            "Clúster Estratégico / Motor Regional".to_string()
+        } else if lq_fin >= 1.0 && efecto_competitivo < 0.0 {
+            "Sector Especializado en Reconversión".to_string()
+        } else if lq_fin < 1.0 && efecto_competitivo >= 0.0 {
+            "Sector Dinámico con Potencial".to_string()
+        } else {
+            "Sector Base / Rezagado".to_string()
+        };
+
+        filas.push(FilaResultadoAnalitico {
+            codigo_scian: cod,
+            descripcion_scian: descripcion,
+            valor_inicial_region: v_reg_ini,
+            valor_final_region: v_reg_fin,
+            cagr_regional: cagr_reg,
+            lq_inicial: lq_ini,
+            lq_final: lq_fin,
+            efecto_nacional,
+            efecto_sectorial,
+            efecto_competitivo,
+            clasificacion,
+            es_confidencial,
+        });
+    }
+
+    filas.sort_by(|a, b| {
+        b.lq_final
+            .partial_cmp(&a.lq_final)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(ResultadoConsultaAnalitica {
+        parametros: params,
+        poblacion_inicial_region: pob_ini,
+        poblacion_final_region: pob_fin,
+        cagr_poblacional: cagr_pob,
+        indice_especializacion_global: suma_krugman * 0.5,
+        total_actividades_evaluadas: filas.len(),
+        total_confidenciales,
+        filas,
     })
 }

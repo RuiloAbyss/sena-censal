@@ -16,11 +16,11 @@ export default function Sidebar({
   onResincronizarGeo,
 }: Props) {
   const menu: { id: VistaMenu; titulo: string; sub: string; activo: boolean }[] = [
-    { id: "DESCARGAR", titulo: "Descargar Datos", sub: "API INEGI • CPV & SAIC", activo: true },
-    { id: "CONSULTA", titulo: "Construir Consulta", sub: "CAGR, LQ, Shift-Share", activo: false },
-    { id: "RESULTADOS", titulo: "Resultados", sub: "Tabulados y Gráficas", activo: false },
-    { id: "CONFIGURACION", titulo: "Configuración", sub: "Token y Base Local", activo: false },
-  ];
+  { id: "DESCARGAR", titulo: "1. Descargar Datos", sub: "API INEGI • CPV & SAIC", activo: true },
+  { id: "CONSULTA", titulo: "2. Construir Consulta", sub: "CAGR, LQ, Shift-Share", activo: true },
+  { id: "RESULTADOS", titulo: "3. Resultados", sub: "Tabulados y Gráficas", activo: false },
+  { id: "CONFIGURACION", titulo: "4. Configuración", sub: "Parámetros y Caché", activo: false },
+];
 
   return (
     <aside className="w-68 bg-[#0B0F17] border-r border-slate-800 flex flex-col justify-between shrink-0 select-none">

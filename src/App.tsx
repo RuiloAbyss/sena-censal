@@ -5,23 +5,22 @@ import Sidebar, { VistaMenu } from "./components/Sidebar";
 import GeoHeader, { AlcanceGeo } from "./components/GeoHeader";
 import CpvModule from "./components/CpvModule";
 import SaicModule from "./components/SaicModule";
+import QueryBuilderModule from "./components/QueryBuilderModule";
 import QueueHud from "./components/QueueHud";
 import { DestinoGeo, EntidadGeo, EstadoHUD, MunicipioGeo } from "./types";
+import { DownloadIcon } from "./components/Icons";
 
 export default function App() {
   const [vistaActiva, setVistaActiva] = useState<VistaMenu>("DESCARGAR");
   const [fuenteActiva, setFuenteActiva] = useState<"CPV" | "SAIC">("CPV");
-  const [tokenInegi, setTokenInegi] = useState("");
 
-  // --- ESTADO LEÍDO EXCLUSIVAMENTE DE LAS TABLAS SQLITE `cat_entidades` y `cat_municipios` ---
   const [entidades, setEntidades] = useState<EntidadGeo[]>([]);
   const [cveEntActual, setCveEntActual] = useState("");
   const [municipios, setMunicipios] = useState<MunicipioGeo[]>([]);
   const [alcance, setAlcance] = useState<AlcanceGeo>("MUNICIPAL");
-  const [todosLosMunicipios, setTodosLosMunicipios] = useState(true);
+  const [todosLosMunicipios, setTodosLosMunicipios] = useState(false);
   const [municipiosSeleccionados, setMunicipiosSeleccionados] = useState<string[]>([]);
 
-  // --- ESTADO HUD ---
   const [hudAbierto, setHudAbierto] = useState(true);
   const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
     tareas: [],
@@ -32,7 +31,21 @@ export default function App() {
       registros_saic: 0,
       confidenciales_saic: 0,
     },
+    descargas: {
+      llaves_cpv: [],
+      llaves_saic: [],
+    },
   });
+
+  // Conjuntos O(1) para verificar exactamente "cvegeo|id|periodo"
+  const setLlavesCpv = useMemo(
+    () => new Set(estadoHud.descargas.llaves_cpv),
+    [estadoHud.descargas.llaves_cpv]
+  );
+  const setLlavesSaic = useMemo(
+    () => new Set(estadoHud.descargas.llaves_saic),
+    [estadoHud.descargas.llaves_saic]
+  );
 
   async function cargarEntidadesDesdeSQLite() {
     try {
@@ -64,7 +77,6 @@ export default function App() {
     };
   }, []);
 
-  // Leer los municipios desde la tabla `cat_municipios` cada vez que se selecciona una entidad
   useEffect(() => {
     if (!cveEntActual) return;
     invoke<MunicipioGeo[]>("obtener_municipios_locales", { cveEnt: cveEntActual })
@@ -82,10 +94,11 @@ export default function App() {
     await invoke("sincronizar_catalogo_geo_inegi");
   }
 
-  // Construye las claves geoestadísticas reales ("00", "18", "18017") a partir de la tabla SQLite
   const destinosResueltos: DestinoGeo[] = useMemo(() => {
     if (alcance === "NACIONAL_UNICO") {
-      return [{ cvegeo: "00", cve_ent: "00", cve_mun: "000", nomgeo: "Estados Unidos Mexicanos (00)" }];
+      return [
+        { cvegeo: "00", cve_ent: "00", cve_mun: "000", nomgeo: "Estados Unidos Mexicanos (00)" },
+      ];
     }
     if (alcance === "TODOS_ESTADOS") {
       return entidades.map((e) => ({
@@ -98,7 +111,14 @@ export default function App() {
     const entObj = entidades.find((e) => e.cve_ent === cveEntActual);
     if (alcance === "ESTATAL") {
       return entObj
-        ? [{ cvegeo: entObj.cve_ent, cve_ent: entObj.cve_ent, cve_mun: "000", nomgeo: entObj.nomgeo }]
+        ? [
+            {
+              cvegeo: entObj.cve_ent,
+              cve_ent: entObj.cve_ent,
+              cve_mun: "000",
+              nomgeo: entObj.nomgeo,
+            },
+          ]
         : [];
     }
     const muns = todosLosMunicipios
@@ -137,15 +157,13 @@ export default function App() {
             setTodosLosMunicipios={setTodosLosMunicipios}
             municipiosSeleccionados={municipiosSeleccionados}
             setMunicipiosSeleccionados={setMunicipiosSeleccionados}
-            tokenInegi={tokenInegi}
-            setTokenInegi={setTokenInegi}
             destinosResueltos={destinosResueltos}
+            setLlavesActivas={fuenteActiva === "CPV" ? setLlavesCpv : setLlavesSaic}
           />
         )}
 
         <div className="flex-1 overflow-y-auto p-6 pb-56">
           {catalogoGeoVacio ? (
-            /* PANTALLA DE PRIMERA EJECUCIÓN: SINCRONIZACIÓN REAL DE ESTADOS Y MUNICIPIOS DEL INEGI */
             <div className="max-w-2xl mx-auto mt-16 bg-[#111726] border border-slate-800 rounded-xl p-8 text-center space-y-5 shadow-2xl">
               <span className="px-3 py-1 rounded-full text-xs font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 Base de Datos Geográfica Vacía (Primera Ejecución)
@@ -154,20 +172,15 @@ export default function App() {
                 Inicialización del Marco Geoestadístico Nacional (INEGI)
               </h2>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Para operar sin presets estáticos, SENA-Censal necesita conectarse al{" "}
-                <strong className="text-white">
-                  Servicio Web del Catálogo Único de Claves Geoestadísticas del INEGI (wscatgeo v2)
-                </strong>{" "}
-                y descargar las 32 Entidades Federativas y la totalidad de los Municipios de México hacia las tablas propias{" "}
-                <code className="text-blue-400">cat_entidades</code> y{" "}
-                <code className="text-blue-400">cat_municipios</code> en SQLite.
+                Descarga las 32 Entidades Federativas y todos los Municipios de México hacia tu base de datos local SQLite.
               </p>
 
               <button
                 onClick={handleDescargarCatalogoGeoInegi}
-                className="px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg text-sm shadow-lg transition"
+                className="inline-flex items-center gap-2 px-6 py-3 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg text-sm shadow-lg transition"
               >
-                Descargar Catálogo Oficial de Estados y Municipios (INEGI)
+                <DownloadIcon className="w-4 h-4" />
+                <span>Descargar Catálogo Oficial de Estados y Municipios (INEGI)</span>
               </button>
             </div>
           ) : vistaActiva === "DESCARGAR" ? (
@@ -175,11 +188,10 @@ export default function App() {
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div>
                   <h2 className="text-base font-bold text-white">
-                    Extracción Directa API de Indicadores INEGI → SQLite
+                    1. Descargar Datos (Extracción Directa INEGI → SQLite)
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Catálogo cargado desde SQLite: {entidades.length} entidades y{" "}
-                    {estadoHud.resumen_bd.municipios_guardados.toLocaleString()} municipios disponibles.
+                    La verificación circular verde se calcula específicamente para los municipios o estados activos en tu filtro superior.
                   </p>
                 </div>
 
@@ -192,7 +204,7 @@ export default function App() {
                         : "text-slate-400 hover:text-slate-200"
                     }`}
                   >
-                    1. Censo de Población (CPV - BISE)
+                    1. Censo de Población (CPV)
                   </button>
                   <button
                     onClick={() => setFuenteActiva("SAIC")}
@@ -202,17 +214,30 @@ export default function App() {
                         : "text-slate-400 hover:text-slate-200"
                     }`}
                   >
-                    2.Actividad Económica (SAIC / BIE-BISE)
+                    2. Actividad Económica (SAIC)
                   </button>
                 </div>
               </div>
 
               {fuenteActiva === "CPV" ? (
-                <CpvModule tokenInegi={tokenInegi} destinos={destinosResueltos} />
+                <CpvModule
+                  destinos={destinosResueltos}
+                  setLlavesCpv={setLlavesCpv}
+                  onAbrirHud={() => setHudAbierto(true)}
+                />
               ) : (
-                <SaicModule tokenInegi={tokenInegi} destinos={destinosResueltos} />
+                <SaicModule
+                  destinos={destinosResueltos}
+                  setLlavesSaic={setLlavesSaic}
+                  onAbrirHud={() => setHudAbierto(true)}
+                />
               )}
             </div>
+          ) : vistaActiva === "CONSULTA" ? (
+            <QueryBuilderModule
+              destinosActivos={destinosResueltos}
+              entidades={entidades}
+            />
           ) : (
             <div className="max-w-xl mx-auto mt-16 bg-[#111726] border border-slate-800 rounded-xl p-8 text-center">
               <h3 className="text-sm font-bold text-white">Módulo {vistaActiva} (Pendiente)</h3>
