@@ -153,84 +153,30 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
     let token = obtener_token_inegi(db_path)?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(30))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
         .map_err(|e| format!("Error creando cliente HTTP: {}", e))?;
 
     let mut mapa_scian: BTreeMap<String, ItemCatalogoScian> = BTreeMap::new();
 
-    // 1. Escanear el bloque de indicadores de Censos Económicos en BISE (5300000001..5300000060)
-    // utilizando exactamente la estructura de URL que compartiste:
-    // https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/5300000018/es/00/false/BISE/2.0/{token}?type=json
-    let ids_censos_economicos: Vec<String> = (1..=45)
-        .map(|n| format!("530000{:04}", n))
-        .collect();
+    // 1. Obtener la estructura base de los grandes sectores (2 dígitos)
+    let url_cl_topic = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_TOPIC/null/es/BIE-BISE/2.0/{}?type=json",
+        token
+    );
 
-    for ind_id in &ids_censos_economicos {
-        let url_ind = format!(
-            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/00/false/BISE/2.0/{}?type=json",
-            ind_id, token
-        );
+    if let Ok(resp) = client.get(&url_cl_topic).header("Accept", "application/json").send().await {
+        if resp.status().is_success() {
+            if let Ok(txt) = resp.text().await {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if let Some(codes) = val.get("CODE").and_then(|c| c.as_array()) {
+                        for item in codes {
+                            let desc = item.get("Description").and_then(|d| d.as_str()).unwrap_or("");
+                            let id_val = item.get("value").and_then(|v| v.as_str()).unwrap_or("628194");
 
-        if let Ok(resp) = client
-            .get(&url_ind)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        if let Some(series) = val.get("Series").and_then(|s| s.as_array()) {
-                            if let Some(primera) = series.first() {
-                                // Consultar el nombre oficial de este indicador 530000xxxx en CL_INDICATOR
-                                let url_cl = format!(
-                                    "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
-                                    ind_id, token
-                                );
-                                let mut nombre_indicador = format!("Indicador Económico BISE {}", ind_id);
-                                if let Ok(r_cl) = client.get(&url_cl).send().await {
-                                    if let Ok(t_cl) = r_cl.text().await {
-                                        if let Ok(v_cl) = serde_json::from_str::<Value>(&t_cl) {
-                                            if let Some(desc_oficial) = v_cl
-                                                .get("CODE")
-                                                .and_then(|c| c.as_array())
-                                                .and_then(|a| a.first())
-                                                .and_then(|f| f.get("Description"))
-                                                .and_then(|d| d.as_str())
-                                            {
-                                                nombre_indicador = desc_oficial.trim().to_string();
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Si el nombre contiene una clave SCIAN la extrae, si es un indicador global de CE lo registra con su ID
-                                if let Some((cod, desc)) =
-                                    extraer_scian_de_texto_inegi(&nombre_indicador)
-                                {
-                                    insertar_con_ancestros(
-                                        &mut mapa_scian,
-                                        periodo,
-                                        cod,
-                                        desc,
-                                        ind_id.clone(),
-                                    );
-                                } else if primera.get("OBSERVATIONS").is_some() {
-                                    let cod_ind = format!("CE-{}", &ind_id[6..]);
-                                    mapa_scian.insert(
-                                        cod_ind.clone(),
-                                        ItemCatalogoScian {
-                                            periodo,
-                                            codigo_scian: cod_ind,
-                                            codigo_padre: String::new(),
-                                            descripcion_scian: nombre_indicador,
-                                            nivel: 2,
-                                            indicador_id: ind_id.clone(),
-                                        },
-                                    );
-                                }
+                            if let Some((cod, nom)) = extraer_scian_de_texto_inegi(desc) {
+                                insertar_con_ancestros(&mut mapa_scian, periodo, cod, nom, id_val.to_string());
                             }
                         }
                     }
@@ -239,22 +185,24 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
         }
     }
 
-    // 2. Complementar con el barrido de actividades SCIAN (2 a 6 dígitos) en la API de INEGI usando el mismo Token
-    for sector_pref in ["11", "21", "23", "31", "43", "46", "48", "51", "52", "54", "61", "62", "71", "72", "81"] {
-        let url_denue = format!(
-            "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/00/0/0/0/0/{}/0/0/0/0/1/80/0/{}",
-            sector_pref, token
+    // 2. Barrido exhaustivo hacia las ramas hijo (3, 4, 5 y 6 dígitos)
+    // Se recorren los prefijos de todos los sectores económicos para traer la totalidad de clases
+    let sectores_barrido = [
+        "11", "21", "22", "23", "31", "32", "33", "43", "46", "48", "49", 
+        "51", "52", "53", "54", "55", "56", "61", "62", "71", "72", "81"
+    ];
+
+    for sector in sectores_barrido {
+        // Consultar hasta 250 clases por sector directamente del endpoint de actividad
+        let url_hijos = format!(
+            "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/{}/00/0/0/0/0/0/0/0/0/1/250/0/{}",
+            sector, token
         );
 
-        if let Ok(resp) = client
-            .get(&url_denue)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            if let Ok(txt) = resp.text().await {
-                let parsed_val: Option<Value> =
-                    serde_json::from_str(&txt).ok().map(|v: Value| {
+        if let Ok(resp) = client.get(&url_hijos).header("Accept", "application/json").send().await {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    let parsed_val: Option<Value> = serde_json::from_str(&txt).ok().map(|v: Value| {
                         if let Some(inner_str) = v.as_str() {
                             serde_json::from_str(inner_str).unwrap_or(v)
                         } else {
@@ -262,22 +210,24 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
                         }
                     });
 
-                if let Some(arr) = parsed_val.and_then(|v| v.as_array().cloned()) {
-                    for registro in arr {
-                        let texto_clase = registro
-                            .get("Clase_actividad")
-                            .or_else(|| registro.get("Actividad"))
-                            .and_then(|c| c.as_str())
-                            .unwrap_or("");
+                    if let Some(arr) = parsed_val.and_then(|v| v.as_array().cloned()) {
+                        for reg in arr {
+                            let texto_clase = reg
+                                .get("Clase_actividad")
+                                .or_else(|| reg.get("Actividad"))
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("");
 
-                        if let Some((cod, desc)) = extraer_scian_de_texto_inegi(texto_clase) {
-                            insertar_con_ancestros(
-                                &mut mapa_scian,
-                                periodo,
-                                cod,
-                                desc,
-                                "5300000018".to_string(),
-                            );
+                            if let Some((cod_hijo, desc_hijo)) = extraer_scian_de_texto_inegi(texto_clase) {
+                                // Inserta la clase (6 dígitos) y reconstruye en cascada subrama (5d), rama (4d) y subsector (3d)
+                                insertar_con_ancestros(
+                                    &mut mapa_scian,
+                                    periodo,
+                                    cod_hijo,
+                                    desc_hijo,
+                                    "628194".to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -287,7 +237,7 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
 
     if mapa_scian.is_empty() {
         return Err(format!(
-            "El servidor del INEGI no devolvió resultados para el periodo {}. Verifica que el Token guardado en '4. Configuración' sea válido.",
+            "No se pudieron descargar las actividades económicas para el periodo {}. Verifica la conexión con INEGI.",
             periodo
         ));
     }
