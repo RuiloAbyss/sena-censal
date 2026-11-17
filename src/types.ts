@@ -1,3 +1,5 @@
+export type VistaMenu = "DESCARGAR" | "CONSULTA" | "RESULTADOS" | "CONFIGURACION";
+
 export interface EntidadGeo {
   cve_ent: string;
   nomgeo: string;
@@ -21,41 +23,17 @@ export interface DestinoGeo {
 }
 
 export interface ItemCatalogoScian {
+  periodo: number;
   codigo_scian: string;
   codigo_padre: string;
   descripcion_scian: string;
   nivel: number;
   indicador_id: string;
-  banco: string;
-  periodos_csv: string;
-}
-
-export interface IndicadorMetaCPV {
-  id: string;
-  descripcion: string;
-}
-
-export interface IndicadorScianMeta {
-  indicador_id: string;
-  codigo_scian: string;
-  descripcion_scian: string;
-  nivel: number;
-  banco: string;
-}
-
-export interface NodoScian {
-  codigo: string;
-  descripcion: string;
-  nivel: number; // 2=Sector, 3=Subsector, 4=Rama, 5=Subrama, 6=Clase
-  indicador_id: string;
-  banco: string;
-  periodos: number[];
-  hijos: NodoScian[];
 }
 
 export interface TareaCola {
   id: number;
-  fuente: "GEO" | "CPV" | "SAIC";
+  fuente: string;
   titulo: string;
   detalle_geo: string;
   fase: string;
@@ -69,7 +47,7 @@ export interface TareaCola {
 export interface ResumenBD {
   entidades_guardadas: number;
   municipios_guardados: number;
-  derivaciones_scian_guardadas: number;
+  claves_scian_guardadas: number;
   registros_cpv: number;
   registros_saic: number;
   confidenciales_saic: number;
@@ -78,22 +56,13 @@ export interface ResumenBD {
 export interface EstadoDescargas {
   llaves_cpv: string[];
   llaves_saic: string[];
+  periodos_scian_sincronizados: number[];
 }
 
 export interface EstadoHUD {
   tareas: TareaCola[];
   resumen_bd: ResumenBD;
   descargas: EstadoDescargas;
-}
-
-export interface ParametrosConsultaAnalitica {
-  modelo: "LQ_ESPECIALIZACION" | "SHIFT_SHARE_INTERCENSAL" | "CLUSTERS_FREGOSO";
-  cvegeo_estudio: string;
-  nomgeo_estudio: string;
-  cvegeo_referencia: string;
-  anio_inicial: number;
-  anio_final: number;
-  nivel_scian_filtro: number;
 }
 
 export interface FilaResultadoAnalitico {
@@ -112,7 +81,6 @@ export interface FilaResultadoAnalitico {
 }
 
 export interface ResultadoConsultaAnalitica {
-  parametros: ParametrosConsultaAnalitica;
   poblacion_inicial_region: number;
   poblacion_final_region: number;
   cagr_poblacional: number;
@@ -120,28 +88,4 @@ export interface ResultadoConsultaAnalitica {
   total_actividades_evaluadas: number;
   total_confidenciales: number;
   filas: FilaResultadoAnalitico[];
-}
-
-export interface ItemCatalogoScian {
-  periodo: number;
-  codigo_scian: string;
-  codigo_padre: string;
-  descripcion_scian: string;
-  nivel: number;
-}
-
-export interface EstadoDescargas {
-  llaves_cpv: string[];
-  llaves_saic: string[];
-  periodos_scian_escaneados: number[];
-}
-
-export interface NodoScianApi {
-  codigo_scian: string;
-  codigo_padre: string;
-  descripcion_scian: string;
-  nivel: number;
-  tiene_hijos: boolean;
-  periodos_censales: number[];
-  hijos: NodoScianApi[];
 }

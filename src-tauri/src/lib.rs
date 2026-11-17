@@ -6,8 +6,15 @@ pub mod saic;
 
 use cpv::SolicitudDescargaCPV;
 use db::{
-    EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
-    ResultadoConsultaAnalitica, ResumenBD,
+    EntidadGeo, 
+    EstadoDescargas, 
+    ItemCatalogoScian, 
+    MunicipioGeo, 
+    ParametrosConsultaAnalitica,
+    RegistroCPV, 
+    RegistroSAIC, 
+    ResultadoConsultaAnalitica, 
+    ResumenBD,
 };
 use saic::SolicitudDescargaSAIC;
 use serde::{Deserialize, Serialize};
@@ -610,6 +617,29 @@ fn limpiar_bd_total(
     Ok(borrados)
 }
 
+#[tauri::command]
+fn consultar_cpv_simple(
+    cve_ent: String,
+    cvegeo: String,
+    periodo: i32,
+    state: State<'_, AppState>,
+) -> Result<Vec<RegistroCPV>, String> {
+    db::consultar_cpv_simple_db(&state.db_path, &cve_ent, &cvegeo, periodo)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn consultar_saic_simple(
+    cve_ent: String,
+    cvegeo: String,
+    periodo: i32,
+    nivel_scian: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<RegistroSAIC>, String> {
+    db::consultar_saic_simple_db(&state.db_path, &cve_ent, &cvegeo, periodo, nivel_scian)
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -637,6 +667,8 @@ pub fn run() {
             encolar_descarga_cpv,
             encolar_descarga_saic,
             ejecutar_consulta_analitica,
+            consultar_cpv_simple,
+            consultar_saic_simple,
             obtener_estado_hud,
             limpiar_colas_completadas,
             obtener_token_config,

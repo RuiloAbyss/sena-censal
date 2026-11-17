@@ -823,3 +823,112 @@ pub fn limpiar_base_datos_total_db(
     conn.execute_batch("PRAGMA foreign_keys = ON; VACUUM;")?;
     Ok(total)
 }
+
+// === CONSULTAS SIMPLES POR SEPARADO (CPV Y SAIC) ===
+
+/// Consulta simple de Población y Vivienda (CPV) por locación (`cvegeo` o `"TODOS"` de la entidad) y periodo (`0` = todos)
+pub fn consultar_cpv_simple_db(
+    db_path: &PathBuf,
+    cve_ent: &str,
+    cvegeo: &str,
+    periodo: i32,
+) -> Result<Vec<RegistroCPV>> {
+    let conn = Connection::open(db_path)?;
+    let mut sql = String::from(
+        "SELECT cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor
+         FROM cpv_demografia
+         WHERE 1=1",
+    );
+
+    if cvegeo != "TODOS" && !cvegeo.is_empty() {
+        sql.push_str(&format!(" AND cvegeo = '{}'", cvegeo.replace('\'', "")));
+    } else if cve_ent != "00" && !cve_ent.is_empty() {
+        sql.push_str(&format!(" AND cve_ent = '{}'", cve_ent.replace('\'', "")));
+    }
+
+    if periodo > 0 {
+        sql.push_str(&format!(" AND periodo = {}", periodo));
+    }
+
+    sql.push_str(" ORDER BY cvegeo ASC, periodo DESC, indicador_id ASC LIMIT 3000");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok(RegistroCPV {
+            cvegeo: r.get(0)?,
+            cve_ent: r.get(1)?,
+            cve_mun: r.get(2)?,
+            nomgeo: r.get(3)?,
+            indicador_id: r.get(4)?,
+            indicador_nombre: r.get(5)?,
+            periodo: r.get(6)?,
+            valor: r.get(7)?,
+        })
+    })?;
+
+    let mut lista = Vec::new();
+    for r in rows {
+        lista.push(r?);
+    }
+    Ok(lista)
+}
+
+/// Consulta simple de Censos Económicos (SAIC) por separado, con filtro de locación, periodo y nivel SCIAN
+pub fn consultar_saic_simple_db(
+    db_path: &PathBuf,
+    cve_ent: &str,
+    cvegeo: &str,
+    periodo: i32,
+    nivel_scian: usize,
+) -> Result<Vec<RegistroSAIC>> {
+    let conn = Connection::open(db_path)?;
+    let mut sql = String::from(
+        "SELECT cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, codigo_scian, descripcion_scian, periodo, valor, es_confidencial
+         FROM saic_economia
+         WHERE 1=1",
+    );
+
+    if cvegeo != "TODOS" && !cvegeo.is_empty() {
+        sql.push_str(&format!(" AND cvegeo = '{}'", cvegeo.replace('\'', "")));
+    } else if cve_ent != "00" && !cve_ent.is_empty() {
+        sql.push_str(&format!(" AND cve_ent = '{}'", cve_ent.replace('\'', "")));
+    }
+
+    if periodo > 0 {
+        sql.push_str(&format!(" AND periodo = {}", periodo));
+    }
+
+    sql.push_str(" ORDER BY cvegeo ASC, periodo DESC, codigo_scian ASC LIMIT 5000");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok(RegistroSAIC {
+            cvegeo: r.get(0)?,
+            cve_ent: r.get(1)?,
+            cve_mun: r.get(2)?,
+            nomgeo: r.get(3)?,
+            indicador_id: r.get(4)?,
+            codigo_scian: r.get(5)?,
+            descripcion_scian: r.get(6)?,
+            periodo: r.get(7)?,
+            valor: r.get(8)?,
+            es_confidencial: r.get::<_, i32>(9)? == 1,
+        })
+    })?;
+
+    let mut lista = Vec::new();
+    for r in rows.flatten() {
+        if nivel_scian > 0 {
+            let len_cod = if r.codigo_scian == "31-33" || r.codigo_scian == "48-49" || r.codigo_scian.starts_with("CE-") {
+                2
+            } else {
+                r.codigo_scian.len()
+            };
+            if len_cod != nivel_scian {
+                continue;
+            }
+        }
+        lista.push(r);
+    }
+    Ok(lista)
+}
