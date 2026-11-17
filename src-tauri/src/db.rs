@@ -765,3 +765,61 @@ pub fn ejecutar_consulta_analitica_db(
         filas,
     })
 }
+
+// === LIMPIEZA DE BASE DE DATOS (POR ESTADO, POR MUNICIPIO O TOTAL) ===
+
+/// Elimina todos los datos descargados (CPV y SAIC) de una Entidad Federativa específica (incluyendo sus municipios)
+pub fn limpiar_datos_por_estado_db(db_path: &PathBuf, cve_ent: &str) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let borrados_cpv = tx.execute(
+        "DELETE FROM cpv_demografia WHERE cve_ent = ?1",
+        params![cve_ent],
+    )?;
+    let borrados_saic = tx.execute(
+        "DELETE FROM saic_economia WHERE cve_ent = ?1",
+        params![cve_ent],
+    )?;
+    tx.commit()?;
+    Ok(borrados_cpv + borrados_saic)
+}
+
+/// Elimina todos los datos descargados (CPV y SAIC) de un Municipio específico (`cvegeo` de 5 dígitos)
+pub fn limpiar_datos_por_municipio_db(db_path: &PathBuf, cvegeo: &str) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    let tx = conn.transaction()?;
+    let borrados_cpv = tx.execute(
+        "DELETE FROM cpv_demografia WHERE cvegeo = ?1",
+        params![cvegeo],
+    )?;
+    let borrados_saic = tx.execute(
+        "DELETE FROM saic_economia WHERE cvegeo = ?1",
+        params![cvegeo],
+    )?;
+    tx.commit()?;
+    Ok(borrados_cpv + borrados_saic)
+}
+
+/// Limpia totalmente la base de datos local (opcionalmente conservando el catálogo geográfico, pero preservando siempre el Token en sys_config)
+pub fn limpiar_base_datos_total_db(
+    db_path: &PathBuf,
+    incluir_catalogos_geo_y_scian: bool,
+) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let tx = conn.transaction()?;
+
+    let mut total = 0;
+    total += tx.execute("DELETE FROM cpv_demografia", [])?;
+    total += tx.execute("DELETE FROM saic_economia", [])?;
+
+    if incluir_catalogos_geo_y_scian {
+        total += tx.execute("DELETE FROM cat_scian", [])?;
+        total += tx.execute("DELETE FROM cat_municipios", [])?;
+        total += tx.execute("DELETE FROM cat_entidades", [])?;
+    }
+
+    tx.commit()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; VACUUM;")?;
+    Ok(total)
+}

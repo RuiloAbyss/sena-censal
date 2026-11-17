@@ -296,7 +296,6 @@ async fn encolar_descarga_cpv(
     tokio::spawn(async move {
         let mut paso_actual = 0;
         let mut recolectados = Vec::new();
-        let mut ultimo_error = String::new();
 
         for dest in &solicitud.destinos {
             for ind in &solicitud.indicadores {
@@ -308,48 +307,60 @@ async fn encolar_descarga_cpv(
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
 
-                match cpv::descargar_cpv_real_por_destino(&db_path, dest, ind, &solicitud.periodos_filtro)
-                    .await
+                match cpv::descargar_cpv_real_por_destino(
+                    &db_path,
+                    dest,
+                    ind,
+                    &solicitud.periodos_filtro,
+                )
+                .await
                 {
                     Ok(mut filas) => recolectados.append(&mut filas),
-                    Err(e) => ultimo_error = e,
+                    Err(error_grave) => {
+                        mod_tarea(&tareas_arc, id, |t| {
+                            t.fase = "ERROR".into();
+                            t.progreso_insercion = 0;
+                            t.registros_procesados = 0;
+                            t.mensaje = format!(
+                                "Consulta abortada (Rollback aplicado, 0 guardados): {}",
+                                error_grave
+                            );
+                        });
+                        emitir_hud(&app, &db_path, &tareas_arc);
+                        return;
+                    }
                 }
             }
-        }
-
-        if recolectados.is_empty() {
-            mod_tarea(&tareas_arc, id, |t| {
-                t.fase = "ERROR".into();
-                t.mensaje = format!("Fallo: {}", ultimo_error);
-            });
-            emitir_hud(&app, &db_path, &tareas_arc);
-            return;
         }
 
         let total_filas = recolectados.len();
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "INSERTANDO_SQLITE".into();
             t.total_registros = total_filas;
+            t.mensaje = "Ejecutando transacción atómica en SQLite...".into();
         });
+        emitir_hud(&app, &db_path, &tareas_arc);
 
-        let mut insertados = 0;
-        for chunk in recolectados.chunks(2000) {
-            if let Ok(n) = db::insertar_lote_cpv(&db_path, chunk) {
-                insertados += n;
+        match db::insertar_lote_cpv(&db_path, &recolectados) {
+            Ok(insertados) => {
                 mod_tarea(&tareas_arc, id, |t| {
+                    t.fase = "COMPLETADO".into();
                     t.registros_procesados = insertados;
-                    t.progreso_insercion = ((insertados as f64 / total_filas as f64) * 100.0) as u8;
+                    t.progreso_insercion = 100;
+                    t.mensaje = format!("{} registros CPV confirmados en SQLite.", insertados);
+                });
+                emitir_hud(&app, &db_path, &tareas_arc);
+            }
+            Err(e) => {
+                mod_tarea(&tareas_arc, id, |t| {
+                    t.fase = "ERROR".into();
+                    t.progreso_insercion = 0;
+                    t.registros_procesados = 0;
+                    t.mensaje = format!("Rollback SQLite aplicado por error: {}", e);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
             }
         }
-
-        mod_tarea(&tareas_arc, id, |t| {
-            t.fase = "COMPLETADO".into();
-            t.progreso_insercion = 100;
-            t.mensaje = format!("{} filas CPV guardadas.", insertados);
-        });
-        emitir_hud(&app, &db_path, &tareas_arc);
     });
 
     Ok(id)
@@ -362,19 +373,22 @@ async fn encolar_descarga_saic(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-    let total_pasos = (solicitud.destinos.len() * solicitud.actividades.len()).max(1);
+    let total_destinos = solicitud.destinos.len().max(1);
 
     let tarea = TareaCola {
         id,
         fuente: "SAIC".into(),
-        titulo: format!("SAIC Real ({} claves SCIAN)", solicitud.actividades.len()),
+        titulo: format!(
+            "Descarga Masiva SAIC ({} claves agrupadas/*)",
+            solicitud.actividades.len()
+        ),
         detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 0,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Consultando API INEGI...".into(),
+        mensaje: "Descargando bloque completo de ramas y subramas...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -383,60 +397,43 @@ async fn encolar_descarga_saic(
     emitir_hud(&app, &db_path, &tareas_arc);
 
     tokio::spawn(async move {
-        let mut paso_actual = 0;
         let mut recolectados = Vec::new();
-        let mut ultimo_error = String::new();
+        let mut excepciones_confidencialidad = 0;
 
-        for dest in &solicitud.destinos {
-            for act in &solicitud.actividades {
-                paso_actual += 1;
-                let pct = ((paso_actual as f64 / total_pasos as f64) * 100.0) as u8;
-                mod_tarea(&tareas_arc, id, |t| {
-                    t.progreso_descarga = pct;
-                    t.mensaje = format!("GET SCIAN {} en {}...", act.codigo_scian, dest.nomgeo);
-                });
-                emitir_hud(&app, &db_path, &tareas_arc);
-
-                match saic::descargar_saic_real_por_destino(&db_path, dest, act, &solicitud.periodos_filtro)
-                    .await
-                {
-                    Ok(mut filas) => recolectados.append(&mut filas),
-                    Err(e) => ultimo_error = e,
-                }
-            }
-        }
-
-        if recolectados.is_empty() {
+        for (idx, dest) in solicitud.destinos.iter().enumerate() {
+            let pct = (((idx + 1) as f64 / total_destinos as f64) * 100.0) as u8;
             mod_tarea(&tareas_arc, id, |t| {
-                t.fase = "ERROR".into();
-                t.mensaje = format!("Fallo: {}", ultimo_error);
+                t.progreso_descarga = pct;
+                t.mensaje = format!(
+                    "Descargando lote de {} actividades SCIAN en {}...",
+                    solicitud.actividades.len(),
+                    dest.nomgeo
+                );
             });
             emitir_hud(&app, &db_path, &tareas_arc);
-            return;
-        }
 
-        let total_filas = recolectados.len();
-        mod_tarea(&tareas_arc, id, |t| {
-            t.fase = "INSERTANDO_SQLITE".into();
-            t.total_registros = total_filas;
-        });
-
-        let mut insertados = 0;
-        for chunk in recolectados.chunks(2000) {
-            match db::insertar_lote_saic(&db_path, chunk) {
-                Ok(n) => {
-                    insertados += n;
-                    mod_tarea(&tareas_arc, id, |t| {
-                        t.registros_procesados = insertados;
-                        t.progreso_insercion =
-                            ((insertados as f64 / total_filas as f64) * 100.0) as u8;
-                    });
-                    emitir_hud(&app, &db_path, &tareas_arc);
+            match saic::descargar_lote_saic_por_destino(
+                &db_path,
+                dest,
+                &solicitud.actividades,
+                &solicitud.periodos_filtro,
+            )
+            .await
+            {
+                Ok(mut filas) => {
+                    excepciones_confidencialidad +=
+                        filas.iter().filter(|f| f.es_confidencial).count();
+                    recolectados.append(&mut filas);
                 }
-                Err(e) => {
+                Err(error_grave) => {
                     mod_tarea(&tareas_arc, id, |t| {
                         t.fase = "ERROR".into();
-                        t.mensaje = format!("SQLite Error: {}", e);
+                        t.progreso_insercion = 0;
+                        t.registros_procesados = 0;
+                        t.mensaje = format!(
+                            "Consulta abortada (Rollback aplicado, 0 guardados): {}",
+                            error_grave
+                        );
                     });
                     emitir_hud(&app, &db_path, &tareas_arc);
                     return;
@@ -444,12 +441,37 @@ async fn encolar_descarga_saic(
             }
         }
 
+        let total_filas = recolectados.len();
         mod_tarea(&tareas_arc, id, |t| {
-            t.fase = "COMPLETADO".into();
-            t.progreso_insercion = 100;
-            t.mensaje = format!("{} filas SAIC guardadas.", insertados);
+            t.fase = "INSERTANDO_SQLITE".into();
+            t.total_registros = total_filas;
+            t.mensaje = "Ejecutando transacción atómica en SQLite...".into();
         });
         emitir_hud(&app, &db_path, &tareas_arc);
+
+        match db::insertar_lote_saic(&db_path, &recolectados) {
+            Ok(insertados) => {
+                mod_tarea(&tareas_arc, id, |t| {
+                    t.fase = "COMPLETADO".into();
+                    t.registros_procesados = insertados;
+                    t.progreso_insercion = 100;
+                    t.mensaje = format!(
+                        "{} registros SAIC guardados en lote ({} reservados Art. 38).",
+                        insertados, excepciones_confidencialidad
+                    );
+                });
+                emitir_hud(&app, &db_path, &tareas_arc);
+            }
+            Err(e) => {
+                mod_tarea(&tareas_arc, id, |t| {
+                    t.fase = "ERROR".into();
+                    t.progreso_insercion = 0;
+                    t.registros_procesados = 0;
+                    t.mensaje = format!("Rollback SQLite aplicado por error: {}", e);
+                });
+                emitir_hud(&app, &db_path, &tareas_arc);
+            }
+        }
     });
 
     Ok(id)
@@ -494,7 +516,6 @@ fn guardar_token_config(token: String, state: State<'_, AppState>) -> Result<(),
     db::guardar_config_db(&state.db_path, "inegi_token", token.trim()).map_err(|e| e.to_string())
 }
 
-/// Prueba el token contra la URL exacta que compartiste (INDICATOR/5300000018/es/00/true/BISE/2.0/{token}?type=json)
 #[tauri::command]
 async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
     let token_limpio = token.trim();
@@ -544,7 +565,49 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
         ));
     }
 
-    Err(format!("El token no devolvió la serie esperada. Respuesta: {}", txt))
+    Err(format!(
+        "El token no devolvió la serie esperada. Respuesta: {}",
+        txt
+    ))
+}
+
+#[tauri::command]
+fn limpiar_bd_por_estado(
+    cve_ent: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let borrados =
+        db::limpiar_datos_por_estado_db(&state.db_path, &cve_ent).map_err(|e| e.to_string())?;
+    emitir_hud(&app, &state.db_path, &state.tareas);
+    Ok(borrados)
+}
+
+#[tauri::command]
+fn limpiar_bd_por_municipio(
+    cvegeo: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let borrados =
+        db::limpiar_datos_por_municipio_db(&state.db_path, &cvegeo).map_err(|e| e.to_string())?;
+    emitir_hud(&app, &state.db_path, &state.tareas);
+    Ok(borrados)
+}
+
+#[tauri::command]
+fn limpiar_bd_total(
+    incluir_catalogos: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let borrados = db::limpiar_base_datos_total_db(&state.db_path, incluir_catalogos)
+        .map_err(|e| e.to_string())?;
+    emitir_hud(&app, &state.db_path, &state.tareas);
+    if incluir_catalogos {
+        let _ = app.emit("geo:catalog_ready", ());
+    }
+    Ok(borrados)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -552,7 +615,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let app_dir = app.path().app_data_dir().expect("Error obteniendo app_data_dir");
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .expect("Error obteniendo app_data_dir");
             let db_path = app_dir.join("sena_censal_real.db");
             db::init_db(&db_path).expect("Error inicializando SQLite");
 
@@ -575,7 +641,10 @@ pub fn run() {
             limpiar_colas_completadas,
             obtener_token_config,
             guardar_token_config,
-            probar_token_inegi_cmd
+            probar_token_inegi_cmd,
+            limpiar_bd_por_estado,
+            limpiar_bd_por_municipio,
+            limpiar_bd_total
         ])
         .run(tauri::generate_context!())
         .expect("Error ejecutando SENA-Censal");
