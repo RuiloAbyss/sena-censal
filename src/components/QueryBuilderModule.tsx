@@ -1,304 +1,637 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import {
-  DestinoGeo,
-  EntidadGeo,
-  ResultadoConsultaAnalitica,
-} from "../types";
+import { DestinoGeo, ItemCatalogoScian } from "../types";
+import { DownloadIcon } from "./Icons";
 
 interface Props {
+  fuenteActiva: "CPV" | "SAIC";
+  cveEntActiva: string;
   destinosActivos: DestinoGeo[];
-  entidades: EntidadGeo[];
+  versionDatos: number;
 }
 
-export default function QueryBuilderModule({ destinosActivos, entidades }: Props) {
-  const destinoPrincipal = destinosActivos[0] || {
-    cvegeo: "18017",
-    cve_ent: "18",
-    cve_mun: "017",
-    nomgeo: "Tepic",
-  };
+interface RegistroCPV {
+  cvegeo: string;
+  cve_ent: string;
+  cve_mun: string;
+  nomgeo: string;
+  indicador_id: string;
+  indicador_nombre: string;
+  periodo: number;
+  valor: number;
+}
 
-  const [modelo, setModelo] = useState<
-    "LQ_ESPECIALIZACION" | "SHIFT_SHARE_INTERCENSAL" | "CLUSTERS_FREGOSO"
-  >("CLUSTERS_FREGOSO");
-  const [cvegeoReferencia, setCvegeoReferencia] = useState<string>("00");
-  const [anioInicial, setAnioInicial] = useState<number>(2014);
-  const [anioFinal, setAnioFinal] = useState<number>(2024);
+interface RegistroSAIC {
+  cvegeo: string;
+  cve_ent: string;
+  cve_mun: string;
+  nomgeo: string;
+  indicador_id: string;
+  codigo_scian: string;
+  descripcion_scian: string;
+  periodo: number;
+  valor: number;
+  es_confidencial: boolean;
+}
+
+const PERIODOS_CPV = [1990, 2000, 2010, 2020];
+const INDICADORES_CPV = [
+  { id: "1002000001", descripcion: "Población total" },
+  { id: "1002000002", descripcion: "Población total hombres" },
+  { id: "1002000003", descripcion: "Población total mujeres" },
+  { id: "1002000041", descripcion: "Total de viviendas particulares habitadas" },
+];
+
+const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
+
+export default function QueryBuilderModule({
+  fuenteActiva,
+  cveEntActiva,
+  destinosActivos,
+  versionDatos,
+}: Props) {
+  // === FILTROS IDÉNTICOS A DESCARGA PARA CPV ===
+  const [periodosCpvSel, setPeriodosCpvSel] = useState<number[]>(PERIODOS_CPV);
+  const [indicadoresCpvSel, setIndicadoresCpvSel] = useState<string[]>(
+    INDICADORES_CPV.map((i) => i.id)
+  );
+  const [busquedaCpv, setBusquedaCpv] = useState<string>("");
+  const [filasCpv, setFilasCpv] = useState<RegistroCPV[]>([]);
+
+  // === FILTROS IDÉNTICOS A DESCARGA PARA SAIC ===
+  const [periodoSaicActivo, setPeriodoSaicActivo] = useState<number>(2024);
+  const [catalogoScian, setCatalogoScian] = useState<ItemCatalogoScian[]>([]);
+  const [clavesScianSel, setClavesScianSel] = useState<string[]>([]);
   const [nivelScianFiltro, setNivelScianFiltro] = useState<number>(0);
+  const [soloConValor, setSoloConValor] = useState<boolean>(false);
+  const [busquedaSaic, setBusquedaSaic] = useState<string>("");
+  const [filasSaic, setFilasSaic] = useState<RegistroSAIC[]>([]);
 
-  const [ejecutando, setEjecutando] = useState(false);
-  const [error, setError] = useState("");
-  const [resultado, setResultado] = useState<ResultadoConsultaAnalitica | null>(null);
+  const [cargando, setCargando] = useState<boolean>(false);
 
-  async function handleEjecutarConsulta() {
-    setEjecutando(true);
-    setError("");
-    try {
-      const res = await invoke<ResultadoConsultaAnalitica>(
-        "ejecutar_consulta_analitica",
-        {
-          parametros: {
-            modelo,
-            cvegeo_estudio: destinoPrincipal.cvegeo,
-            nomgeo_estudio: destinoPrincipal.nomgeo,
-            cvegeo_referencia: cvegeoReferencia,
-            anio_inicial: anioInicial,
-            anio_final: anioFinal,
-            nivel_scian_filtro: nivelScianFiltro,
-          },
-        }
-      );
-      setResultado(res);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setEjecutando(false);
-    }
+  // Lista de CVEGEOs seleccionados en la barra superior de Ámbito Geográfico
+  const cvegeosActivos = useMemo(
+    () => destinosActivos.map((d) => d.cvegeo),
+    [destinosActivos]
+  );
+
+  // Cargar catálogo SCIAN del periodo activo en SQLite cuando estamos en SAIC
+  useEffect(() => {
+    if (fuenteActiva !== "SAIC") return;
+    invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
+      periodo: periodoSaicActivo,
+    })
+      .then((items) => {
+        setCatalogoScian(items);
+      })
+      .catch(console.error);
+  }, [fuenteActiva, periodoSaicActivo, versionDatos]);
+
+  // ACTUALIZACIÓN DINÁMICA DE LA TABLA CPV
+  useEffect(() => {
+    if (fuenteActiva !== "CPV") return;
+    setCargando(true);
+    invoke<RegistroCPV[]>("consultar_cpv_dinamico", {
+      cveEnt: cveEntActiva,
+      cvegeosFiltro: cvegeosActivos,
+      periodosFiltro: periodosCpvSel,
+      indicadoresFiltro: indicadoresCpvSel,
+    })
+      .then((res) => setFilasCpv(res))
+      .catch(console.error)
+      .finally(() => setCargando(false));
+  }, [
+    fuenteActiva,
+    cveEntActiva,
+    cvegeosActivos,
+    periodosCpvSel,
+    indicadoresCpvSel,
+    versionDatos,
+  ]);
+
+  // ACTUALIZACIÓN DINÁMICA DE LA TABLA SAIC
+  useEffect(() => {
+    if (fuenteActiva !== "SAIC") return;
+    setCargando(true);
+    invoke<RegistroSAIC[]>("consultar_saic_dinamico", {
+      cveEnt: cveEntActiva,
+      cvegeosFiltro: cvegeosActivos,
+      periodo: periodoSaicActivo,
+      codigosScianFiltro: clavesScianSel,
+      nivelScian: nivelScianFiltro,
+    })
+      .then((res) => setFilasSaic(res))
+      .catch(console.error)
+      .finally(() => setCargando(false));
+  }, [
+    fuenteActiva,
+    cveEntActiva,
+    cvegeosActivos,
+    periodoSaicActivo,
+    clavesScianSel,
+    nivelScianFiltro,
+    versionDatos,
+  ]);
+
+  function togglePeriodoCpv(anio: number) {
+    setPeriodosCpvSel((prev) =>
+      prev.includes(anio) ? prev.filter((a) => a !== anio) : [...prev, anio]
+    );
   }
 
-  return (
-    <div className="max-w-6xl mx-auto space-y-5">
-      {/* Cabecera del Constructor de Consultas */}
-      <div className="border-b border-slate-800 pb-3">
-        <h2 className="text-base font-bold text-white">
-          2. Construir Consulta Analítica (Modelos Económicos e Intercensales)
-        </h2>
-        <p className="text-xs text-slate-400">
-          Cruza en memoria los datos locales de SQLite (CPV + SAIC) aplicando extrapolación geométrica (CAGR), Cociente de Localización (LQ) y Shift-Share.
-        </p>
-      </div>
+  function toggleIndicadorCpv(id: string) {
+    setIndicadoresCpvSel((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
 
-      {/* Formulario de Parámetros del Modelo */}
-      <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
-        <div>
-          <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
-            Territorio de Estudio (Activo)
-          </label>
-          <div className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-2 text-xs font-semibold text-blue-400 truncate">
-            {destinoPrincipal.cvegeo} - {destinoPrincipal.nomgeo}
-          </div>
-        </div>
+  function toggleClaveScian(codigo: string) {
+    setClavesScianSel((prev) =>
+      prev.includes(codigo)
+        ? prev.filter((c) => c !== codigo)
+        : [...prev, codigo]
+    );
+  }
 
-        <div>
-          <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
-            Economía de Referencia (Denominador)
-          </label>
-          <select
-            value={cvegeoReferencia}
-            onChange={(e) => setCvegeoReferencia(e.target.value)}
-            className="w-full bg-[#0B0F17] border border-slate-700 rounded px-3 py-2 text-xs text-white"
-          >
-            <option value="00">00 - Nacional (Total País)</option>
-            {entidades.map((e) => (
-              <option key={e.cve_ent} value={e.cve_ent}>
-                {e.cve_ent} - {e.nomgeo} (Estatal)
-              </option>
-            ))}
-          </select>
-        </div>
+  const cpvFiltradasTexto = useMemo(() => {
+    const q = busquedaCpv.trim().toLowerCase();
+    if (!q) return filasCpv;
+    return filasCpv.filter(
+      (r) =>
+        r.cvegeo.toLowerCase().includes(q) ||
+        r.nomgeo.toLowerCase().includes(q) ||
+        r.indicador_nombre.toLowerCase().includes(q) ||
+        r.indicador_id.includes(q)
+    );
+  }, [filasCpv, busquedaCpv]);
 
-        <div>
-          <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
-            Periodo Intercensal (Inicial → Final)
-          </label>
-          <div className="flex items-center gap-2">
-            <select
-              value={anioInicial}
-              onChange={(e) => setAnioInicial(Number(e.target.value))}
-              className="w-full bg-[#0B0F17] border border-slate-700 rounded px-2 py-2 text-xs text-white font-mono"
-            >
-              {[2004, 2009, 2014, 2019].map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </select>
-            <span className="text-slate-500">→</span>
-            <select
-              value={anioFinal}
-              onChange={(e) => setAnioFinal(Number(e.target.value))}
-              className="w-full bg-[#0B0F17] border border-slate-700 rounded px-2 py-2 text-xs text-white font-mono"
-            >
-              {[2009, 2014, 2019, 2024].map((a) => (
-                <option key={a} value={a}>
-                  {a}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
+  const saicFiltradasTexto = useMemo(() => {
+    const q = busquedaSaic.trim().toLowerCase();
+    return filasSaic.filter((r) => {
+      if (soloConValor && r.valor <= 0) return false;
+      if (!q) return true;
+      return (
+        r.cvegeo.toLowerCase().includes(q) ||
+        r.nomgeo.toLowerCase().includes(q) ||
+        r.codigo_scian.toLowerCase().includes(q) ||
+        r.descripcion_scian.toLowerCase().includes(q)
+      );
+    });
+  }, [filasSaic, busquedaSaic, soloConValor]);
 
-        <div>
-          <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
-            Desagregación SCIAN
-          </label>
-          <select
-            value={nivelScianFiltro}
-            onChange={(e) => setNivelScianFiltro(Number(e.target.value))}
-            className="w-full bg-[#0B0F17] border border-slate-700 rounded px-3 py-2 text-xs text-white"
-          >
-            <option value={0}>Todos los niveles cargados</option>
-            <option value={2}>Gran Sector (2 dígitos)</option>
-            <option value={3}>Subsector (3 dígitos)</option>
-            <option value={4}>Rama (4 dígitos)</option>
-            <option value={5}>Subrama (5 dígitos)</option>
-            <option value={6}>Clase (6 dígitos)</option>
-          </select>
-        </div>
+  function exportarTablaCsv() {
+    let csv = "";
+    let filename = "";
+    if (fuenteActiva === "CPV") {
+      filename = `cpv_${cveEntActiva}.csv`;
+      csv = "CVEGEO,Municipio_Locacion,ID_Indicador,Indicador,Periodo,Valor\n";
+      for (const r of cpvFiltradasTexto) {
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.indicador_id}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
+      }
+    } else {
+      filename = `saic_${cveEntActiva}_${periodoSaicActivo}.csv`;
+      csv = "CVEGEO,Municipio_Locacion,Codigo_SCIAN,Actividad_Economica,Periodo,Valor,Estatus\n";
+      for (const r of saicFiltradasTexto) {
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}",${r.periodo},${r.valor},"${r.es_confidencial ? "Reservado Art.38" : "Publico"}"\n`;
+      }
+    }
+    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
-        <button
-          onClick={handleEjecutarConsulta}
-          disabled={ejecutando}
-          className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded text-xs shadow transition"
-        >
-          {ejecutando ? "Calculando..." : "Ejecutar Modelo en SQLite"}
-        </button>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-mono">
-          {error}
-        </div>
-      )}
-
-      {/* Resultados del Cálculo */}
-      {resultado && (
-        <div className="space-y-4">
-          {/* Tarjetas Resumen Demográfico y Estructural */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="bg-[#111726] border border-slate-800 rounded-lg p-3.5">
-              <span className="text-[10px] font-mono uppercase text-slate-400">
-                CAGR Demográfica (CPV)
-              </span>
-              <p className="text-lg font-bold font-mono text-blue-400 mt-1">
-                {resultado.cagr_poblacional.toFixed(2)}%
-              </p>
-              <span className="text-[10px] text-slate-500">
-                Pob: {resultado.poblacion_inicial_region.toLocaleString()} →{" "}
-                {resultado.poblacion_final_region.toLocaleString()}
-              </span>
+  // ===========================================================================
+  // RENDERIZADO 1: CONSULTA DINÁMICA CPV (CON MISMOS FILTROS QUE DESCARGA CPV)
+  // ===========================================================================
+  if (fuenteActiva === "CPV") {
+    return (
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Panel Izquierdo: Mismos filtros de Años Censales e Indicadores de CpvModule */}
+        <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-5">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                1. Años Censales CPV
+              </h3>
+              <button
+                onClick={() =>
+                  setPeriodosCpvSel(
+                    periodosCpvSel.length === PERIODOS_CPV.length
+                      ? []
+                      : PERIODOS_CPV
+                  )
+                }
+                className="text-[11px] font-mono text-emerald-400 hover:underline"
+              >
+                {periodosCpvSel.length === PERIODOS_CPV.length
+                  ? "Desmarcar"
+                  : "Todos"}
+              </button>
             </div>
-
-            <div className="bg-[#111726] border border-slate-800 rounded-lg p-3.5">
-              <span className="text-[10px] font-mono uppercase text-slate-400">
-                Índice Especialización Krugman
-              </span>
-              <p className="text-lg font-bold font-mono text-emerald-400 mt-1">
-                {resultado.indice_especializacion_global.toFixed(4)}
-              </p>
-              <span className="text-[10px] text-slate-500">
-                Rango [0 Diversificado - 1 Concentrado]
-              </span>
-            </div>
-
-            <div className="bg-[#111726] border border-slate-800 rounded-lg p-3.5">
-              <span className="text-[10px] font-mono uppercase text-slate-400">
-                Actividades Evaluadas
-              </span>
-              <p className="text-lg font-bold font-mono text-white mt-1">
-                {resultado.total_actividades_evaluadas}
-              </p>
-              <span className="text-[10px] text-slate-500">
-                En {resultado.parametros.nomgeo_estudio}
-              </span>
-            </div>
-
-            <div className="bg-[#111726] border border-slate-800 rounded-lg p-3.5">
-              <span className="text-[10px] font-mono uppercase text-slate-400">
-                Reserva Art. 38 LSNIEG
-              </span>
-              <p className="text-lg font-bold font-mono text-amber-400 mt-1">
-                {resultado.total_confidenciales}
-              </p>
-              <span className="text-[10px] text-slate-500">
-                Celdas con secreto estadístico
-              </span>
+            <div className="grid grid-cols-2 gap-2">
+              {PERIODOS_CPV.map((anio) => {
+                const act = periodosCpvSel.includes(anio);
+                return (
+                  <label
+                    key={anio}
+                    className={`flex items-center gap-2 p-2.5 rounded-lg border text-xs font-mono cursor-pointer transition ${
+                      act
+                        ? "bg-emerald-950/30 border-emerald-500/50 text-white font-bold"
+                        : "bg-[#0B0F17] border-slate-800 text-slate-400"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={act}
+                      onChange={() => togglePeriodoCpv(anio)}
+                    />
+                    <span>Censo {anio}</span>
+                  </label>
+                );
+              })}
             </div>
           </div>
 
-          {/* Tabla de Resultados Analíticos */}
-          <div className="bg-[#111726] border border-slate-800 rounded-lg overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#0B0F17] text-slate-400 font-mono text-[10px] uppercase border-b border-slate-800">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                2. Indicadores Demográficos
+              </h3>
+              <button
+                onClick={() =>
+                  setIndicadoresCpvSel(
+                    indicadoresCpvSel.length === INDICADORES_CPV.length
+                      ? []
+                      : INDICADORES_CPV.map((i) => i.id)
+                  )
+                }
+                className="text-[11px] font-mono text-emerald-400 hover:underline"
+              >
+                {indicadoresCpvSel.length === INDICADORES_CPV.length
+                  ? "Desmarcar"
+                  : "Todos"}
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              {INDICADORES_CPV.map((ind) => {
+                const act = indicadoresCpvSel.includes(ind.id);
+                return (
+                  <label
+                    key={ind.id}
+                    className={`flex items-center gap-2.5 p-2.5 rounded-lg border text-xs cursor-pointer transition ${
+                      act
+                        ? "bg-emerald-950/30 border-emerald-500/50 text-white"
+                        : "bg-[#0B0F17] border-slate-800 text-slate-400"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={act}
+                      onChange={() => toggleIndicadorCpv(ind.id)}
+                    />
+                    <span className="font-mono text-[10px] text-emerald-400">
+                      {ind.id}
+                    </span>
+                    <span className="truncate">{ind.descripcion}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Panel Derecho: Tabla Dinámica CPV */}
+        <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-white">
+                Datos Descargados en Tabla CPV ({cpvFiltradasTexto.length}{" "}
+                registros)
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Actualización dinámica según entidad, municipios, años e indicadores marcados.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={busquedaCpv}
+                onChange={(e) => setBusquedaCpv(e.target.value)}
+                placeholder="Buscar municipio o indicador en la tabla..."
+                className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-56"
+              />
+              <button
+                onClick={exportarTablaCsv}
+                disabled={cpvFiltradasTexto.length === 0}
+                className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 disabled:opacity-40 text-xs text-emerald-300 flex items-center gap-1.5"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto max-h-[500px]">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="bg-[#0B0F17] text-slate-400 font-mono uppercase sticky top-0">
+                <tr>
+                  <th className="p-2.5 border-b border-slate-800">CVEGEO</th>
+                  <th className="p-2.5 border-b border-slate-800">
+                    Municipio / Locación
+                  </th>
+                  <th className="p-2.5 border-b border-slate-800">Indicador</th>
+                  <th className="p-2.5 border-b border-slate-800 text-center">
+                    Año
+                  </th>
+                  <th className="p-2.5 border-b border-slate-800 text-right">
+                    Valor
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {cargando ? (
                   <tr>
-                    <th className="px-3 py-2.5">SCIAN</th>
-                    <th className="px-3 py-2.5">Actividad Económica</th>
-                    <th className="px-3 py-2.5 text-right">Valor {anioInicial}</th>
-                    <th className="px-3 py-2.5 text-right">Valor {anioFinal}</th>
-                    <th className="px-3 py-2.5 text-right">CAGR %</th>
-                    <th className="px-3 py-2.5 text-right">LQ ({anioFinal})</th>
-                    <th className="px-3 py-2.5 text-right">Ef. Competitivo</th>
-                    <th className="px-3 py-2.5">Tipología / Clasificación</th>
+                    <td
+                      colSpan={5}
+                      className="p-10 text-center text-slate-400 font-mono"
+                    >
+                      Actualizando tabla CPV desde SQLite...
+                    </td>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {resultado.filas.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="px-4 py-8 text-center text-slate-500 font-mono">
-                        No hay datos SAIC descargados en SQLite para {destinoPrincipal.nomgeo} en los años seleccionados. Ve a "1. Descargar Datos" y descárgalos primero.
+                ) : cpvFiltradasTexto.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="p-10 text-center text-slate-500 font-mono"
+                    >
+                      No hay registros descargados en cpv_demografia para el estado y filtros seleccionados.
+                    </td>
+                  </tr>
+                ) : (
+                  cpvFiltradasTexto.map((r, idx) => (
+                    <tr
+                      key={`${r.cvegeo}-${r.indicador_id}-${r.periodo}-${idx}`}
+                      className="hover:bg-slate-900/60"
+                    >
+                      <td className="p-2.5 font-mono font-bold text-emerald-400">
+                        {r.cvegeo}
+                      </td>
+                      <td className="p-2.5 text-slate-200">{r.nomgeo}</td>
+                      <td className="p-2.5 text-slate-300">
+                        <span className="font-mono text-[10px] text-slate-500 mr-1.5">
+                          [{r.indicador_id}]
+                        </span>
+                        {r.indicador_nombre}
+                      </td>
+                      <td className="p-2.5 font-mono text-center text-slate-300">
+                        {r.periodo}
+                      </td>
+                      <td className="p-2.5 font-mono text-right font-bold text-white">
+                        {r.valor.toLocaleString("es-MX")}
                       </td>
                     </tr>
-                  ) : (
-                    resultado.filas.map((f) => (
-                      <tr key={f.codigo_scian} className="hover:bg-slate-900/50">
-                        <td className="px-3 py-2 font-mono font-bold text-emerald-400">
-                          {f.codigo_scian}
-                        </td>
-                        <td className="px-3 py-2 max-w-xs truncate" title={f.descripcion_scian}>
-                          {f.descripcion_scian}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono">
-                          {f.valor_inicial_region.toLocaleString(undefined, {
-                            maximumFractionDigits: 1,
-                          })}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono">
-                          {f.valor_final_region.toLocaleString(undefined, {
-                            maximumFractionDigits: 1,
-                          })}
-                        </td>
-                        <td className="px-3 py-2 text-right font-mono">
-                          {f.cagr_regional.toFixed(2)}%
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right font-mono font-bold ${
-                            f.lq_final >= 1.0 ? "text-emerald-400" : "text-slate-400"
-                          }`}
-                        >
-                          {f.lq_final.toFixed(2)}
-                        </td>
-                        <td
-                          className={`px-3 py-2 text-right font-mono ${
-                            f.efecto_competitivo >= 0 ? "text-blue-400" : "text-rose-400"
-                          }`}
-                        >
-                          {f.efecto_competitivo >= 0 ? "+" : ""}
-                          {f.efecto_competitivo.toFixed(1)}
-                        </td>
-                        <td className="px-3 py-2">
-                          <span
-                            className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
-                              f.lq_final >= 1.2 && f.efecto_competitivo >= 0
-                                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
-                                : f.es_confidencial
-                                ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-                                : "bg-slate-800 text-slate-300 border-slate-700"
-                            }`}
-                          >
-                            {f.clasificacion}
-                          </span>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  ))
+                )}
+              </tbody>
+            </table>
           </div>
         </div>
-      )}
+      </div>
+    );
+  }
+
+  // ===========================================================================
+  // RENDERIZADO 2: CONSULTA DINÁMICA SAIC (CON MISMOS FILTROS QUE DESCARGA SAIC)
+  // ===========================================================================
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      {/* Panel Izquierdo: Mismos filtros de Periodo Censal y Claves SCIAN de SaicModule */}
+      <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
+        <div className="space-y-2">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 border-b border-slate-800 pb-2">
+            1. Periodo Censal SAIC
+          </h3>
+          <div className="grid grid-cols-2 gap-1.5">
+            {PERIODOS_SAIC.map((anio) => {
+              const act = periodoSaicActivo === anio;
+              return (
+                <button
+                  key={anio}
+                  onClick={() => {
+                    setPeriodoSaicActivo(anio);
+                    setClavesScianSel([]);
+                  }}
+                  className={`p-2 rounded-lg border text-xs font-mono transition ${
+                    act
+                      ? "bg-emerald-600/20 border-emerald-500 text-white font-bold"
+                      : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
+                  }`}
+                >
+                  CE {anio}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              2. Nivel / Actividades SCIAN
+            </h3>
+            {clavesScianSel.length > 0 && (
+              <button
+                onClick={() => setClavesScianSel([])}
+                className="text-[11px] font-mono text-emerald-400 hover:underline"
+              >
+                Ver todas ({clavesScianSel.length} sel.)
+              </button>
+            )}
+          </div>
+
+          <div className="flex gap-1">
+            {[0, 2, 3, 4, 5, 6].map((n) => (
+              <button
+                key={n}
+                onClick={() => setNivelScianFiltro(n)}
+                className={`flex-1 py-1 rounded text-[10px] font-mono border ${
+                  nivelScianFiltro === n
+                    ? "bg-emerald-600 text-white border-emerald-500"
+                    : "bg-[#0B0F17] text-slate-400 border-slate-800"
+                }`}
+              >
+                {n === 0 ? "Todos" : `${n}d`}
+              </button>
+            ))}
+          </div>
+
+          <div className="max-h-64 overflow-y-auto space-y-1 pr-1 bg-[#0B0F17] p-2 rounded border border-slate-800">
+            {catalogoScian
+              .filter(
+                (it) => nivelScianFiltro === 0 || it.nivel === nivelScianFiltro
+              )
+              .map((it) => {
+                const sel = clavesScianSel.includes(it.codigo_scian);
+                return (
+                  <label
+                    key={it.codigo_scian}
+                    className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs cursor-pointer border ${
+                      sel
+                        ? "bg-emerald-950/30 border-emerald-500/40 text-white"
+                        : "border-transparent text-slate-400 hover:bg-slate-900"
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={sel}
+                      onChange={() => toggleClaveScian(it.codigo_scian)}
+                    />
+                    <span className="font-mono text-[10px] text-emerald-400 font-bold shrink-0">
+                      {it.codigo_scian}
+                    </span>
+                    <span className="truncate" title={it.descripcion_scian}>
+                      {it.descripcion_scian}
+                    </span>
+                  </label>
+                );
+              })}
+          </div>
+        </div>
+      </div>
+
+      {/* Panel Derecho: Tabla Dinámica SAIC */}
+      <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-white">
+              Datos Descargados en Tabla SAIC {periodoSaicActivo} (
+              {saicFiltradasTexto.length} registros)
+            </h3>
+            <p className="text-[11px] text-slate-400">
+              Actualización dinámica al cambiar estado, municipio, periodo o rama SCIAN.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer bg-[#0B0F17] border border-slate-700 rounded px-2.5 py-1.5">
+              <input
+                type="checkbox"
+                checked={soloConValor}
+                onChange={(e) => setSoloConValor(e.target.checked)}
+              />
+              <span>Solo valor &gt; 0</span>
+            </label>
+
+            <input
+              type="text"
+              value={busquedaSaic}
+              onChange={(e) => setBusquedaSaic(e.target.value)}
+              placeholder="Buscar municipio o actividad..."
+              className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-52"
+            />
+
+            <button
+              onClick={exportarTablaCsv}
+              disabled={saicFiltradasTexto.length === 0}
+              className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 disabled:opacity-40 text-xs text-emerald-300 flex items-center gap-1.5"
+            >
+              <DownloadIcon className="w-3.5 h-3.5" />
+              <span>CSV</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto max-h-[500px]">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="bg-[#0B0F17] text-slate-400 font-mono uppercase sticky top-0">
+              <tr>
+                <th className="p-2.5 border-b border-slate-800">CVEGEO</th>
+                <th className="p-2.5 border-b border-slate-800">
+                  Municipio / Locación
+                </th>
+                <th className="p-2.5 border-b border-slate-800">SCIAN</th>
+                <th className="p-2.5 border-b border-slate-800">
+                  Actividad Económica
+                </th>
+                <th className="p-2.5 border-b border-slate-800 text-center">
+                  Periodo
+                </th>
+                <th className="p-2.5 border-b border-slate-800 text-right">
+                  Valor
+                </th>
+                <th className="p-2.5 border-b border-slate-800 text-center">
+                  Estatus
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {cargando ? (
+                <tr>
+                  <td
+                    colSpan={7}
+                    className="p-10 text-center text-slate-400 font-mono"
+                  >
+                    Actualizando tabla SAIC desde SQLite...
+                  </td>
+                </tr>
+              ) : saicFiltradasTexto.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={7}
+                    className="p-10 text-center text-slate-500 font-mono"
+                  >
+                    No hay registros descargados en saic_economia para el periodo {periodoSaicActivo} y filtros seleccionados.
+                  </td>
+                </tr>
+              ) : (
+                saicFiltradasTexto.map((r, idx) => (
+                  <tr
+                    key={`${r.cvegeo}-${r.codigo_scian}-${r.periodo}-${idx}`}
+                    className="hover:bg-slate-900/60"
+                  >
+                    <td className="p-2.5 font-mono font-bold text-emerald-400">
+                      {r.cvegeo}
+                    </td>
+                    <td className="p-2.5 text-slate-200">{r.nomgeo}</td>
+                    <td className="p-2.5 font-mono font-bold text-cyan-400">
+                      {r.codigo_scian}
+                    </td>
+                    <td className="p-2.5 text-slate-300">
+                      {r.descripcion_scian}
+                    </td>
+                    <td className="p-2.5 font-mono text-center text-slate-300">
+                      {r.periodo}
+                    </td>
+                    <td className="p-2.5 font-mono text-right font-bold text-white">
+                      {r.valor.toLocaleString("es-MX")}
+                    </td>
+                    <td className="p-2.5 text-center">
+                      {r.es_confidencial ? (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          Art. 38
+                        </span>
+                      ) : r.valor > 0 ? (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">
+                          Público
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-800 text-slate-400">
+                          0
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 }

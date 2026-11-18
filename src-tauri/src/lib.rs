@@ -6,15 +6,8 @@ pub mod saic;
 
 use cpv::SolicitudDescargaCPV;
 use db::{
-    EntidadGeo, 
-    EstadoDescargas, 
-    ItemCatalogoScian, 
-    MunicipioGeo, 
-    ParametrosConsultaAnalitica,
-    RegistroCPV, 
-    RegistroSAIC, 
-    ResultadoConsultaAnalitica, 
-    ResumenBD,
+    EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
+    RegistroCPV, RegistroSAIC, ResultadoConsultaAnalitica, ResumenBD,
 };
 use saic::SolicitudDescargaSAIC;
 use serde::{Deserialize, Serialize};
@@ -162,6 +155,7 @@ async fn sincronizar_catalogo_scian_periodo(
                 );
             });
             emitir_hud(&app, &state.db_path, &state.tareas);
+            let _ = app.emit("data:updated", ());
             Ok(items)
         }
         Err(err) => {
@@ -259,6 +253,7 @@ async fn sincronizar_catalogo_geo_inegi(
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
                 let _ = app.emit("geo:catalog_ready", ());
+                let _ = app.emit("data:updated", ());
             }
             Err(err) => {
                 mod_tarea(&tareas_arc, id, |t| {
@@ -357,6 +352,8 @@ async fn encolar_descarga_cpv(
                     t.mensaje = format!("{} registros CPV confirmados en SQLite.", insertados);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
+                // Notificar a toda la aplicación que la base de datos tiene nuevos registros CPV
+                let _ = app.emit("data:updated", ());
             }
             Err(e) => {
                 mod_tarea(&tareas_arc, id, |t| {
@@ -468,6 +465,8 @@ async fn encolar_descarga_saic(
                     );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
+                // Notificar inmediatamente a todas las tablas de la interfaz que SQLite se actualizó
+                let _ = app.emit("data:updated", ());
             }
             Err(e) => {
                 mod_tarea(&tareas_arc, id, |t| {
@@ -490,6 +489,44 @@ fn ejecutar_consulta_analitica(
     state: State<'_, AppState>,
 ) -> Result<ResultadoConsultaAnalitica, String> {
     db::ejecutar_consulta_analitica_db(&state.db_path, parametros).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn consultar_cpv_dinamico(
+    cve_ent: String,
+    cvegeos_filtro: Vec<String>,
+    periodos_filtro: Vec<i32>,
+    indicadores_filtro: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<RegistroCPV>, String> {
+    db::consultar_cpv_dinamico_db(
+        &state.db_path,
+        &cve_ent,
+        &cvegeos_filtro,
+        &periodos_filtro,
+        &indicadores_filtro,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn consultar_saic_dinamico(
+    cve_ent: String,
+    cvegeos_filtro: Vec<String>,
+    periodo: i32,
+    codigos_scian_filtro: Vec<String>,
+    nivel_scian: usize,
+    state: State<'_, AppState>,
+) -> Result<Vec<RegistroSAIC>, String> {
+    db::consultar_saic_dinamico_db(
+        &state.db_path,
+        &cve_ent,
+        &cvegeos_filtro,
+        periodo,
+        &codigos_scian_filtro,
+        nivel_scian,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -572,10 +609,7 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
         ));
     }
 
-    Err(format!(
-        "El token no devolvió la serie esperada. Respuesta: {}",
-        txt
-    ))
+    Err(format!("El token no devolvió la serie esperada. Respuesta: {}", txt))
 }
 
 #[tauri::command]
@@ -587,6 +621,7 @@ fn limpiar_bd_por_estado(
     let borrados =
         db::limpiar_datos_por_estado_db(&state.db_path, &cve_ent).map_err(|e| e.to_string())?;
     emitir_hud(&app, &state.db_path, &state.tareas);
+    let _ = app.emit("data:updated", ());
     Ok(borrados)
 }
 
@@ -599,6 +634,7 @@ fn limpiar_bd_por_municipio(
     let borrados =
         db::limpiar_datos_por_municipio_db(&state.db_path, &cvegeo).map_err(|e| e.to_string())?;
     emitir_hud(&app, &state.db_path, &state.tareas);
+    let _ = app.emit("data:updated", ());
     Ok(borrados)
 }
 
@@ -614,30 +650,8 @@ fn limpiar_bd_total(
     if incluir_catalogos {
         let _ = app.emit("geo:catalog_ready", ());
     }
+    let _ = app.emit("data:updated", ());
     Ok(borrados)
-}
-
-#[tauri::command]
-fn consultar_cpv_simple(
-    cve_ent: String,
-    cvegeo: String,
-    periodo: i32,
-    state: State<'_, AppState>,
-) -> Result<Vec<RegistroCPV>, String> {
-    db::consultar_cpv_simple_db(&state.db_path, &cve_ent, &cvegeo, periodo)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn consultar_saic_simple(
-    cve_ent: String,
-    cvegeo: String,
-    periodo: i32,
-    nivel_scian: usize,
-    state: State<'_, AppState>,
-) -> Result<Vec<RegistroSAIC>, String> {
-    db::consultar_saic_simple_db(&state.db_path, &cve_ent, &cvegeo, periodo, nivel_scian)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -645,10 +659,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let app_dir = app
-                .path()
-                .app_data_dir()
-                .expect("Error obteniendo app_data_dir");
+            let app_dir = app.path().app_data_dir().expect("Error obteniendo app_data_dir");
             let db_path = app_dir.join("sena_censal_real.db");
             db::init_db(&db_path).expect("Error inicializando SQLite");
 
@@ -667,8 +678,8 @@ pub fn run() {
             encolar_descarga_cpv,
             encolar_descarga_saic,
             ejecutar_consulta_analitica,
-            consultar_cpv_simple,
-            consultar_saic_simple,
+            consultar_cpv_dinamico,
+            consultar_saic_dinamico,
             obtener_estado_hud,
             limpiar_colas_completadas,
             obtener_token_config,

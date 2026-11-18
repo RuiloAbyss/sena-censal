@@ -9,7 +9,7 @@ import {
   VistaMenu,
 } from "./types";
 import Sidebar from "./components/Sidebar";
-import QueueHUD from "./components/QueueHUD";
+import QueueHUD from "./components/QueueHud";
 import CpvModule from "./components/CpvModule";
 import SaicModule from "./components/SaicModule";
 import QueryBuilderModule from "./components/QueryBuilderModule";
@@ -30,6 +30,9 @@ export default function App() {
   const [incluirTotalEstatal, setIncluirTotalEstatal] = useState<boolean>(true);
   const [municipiosManuales, setMunicipiosManuales] = useState<string[]>([]);
   const [busquedaMun, setBusquedaMun] = useState<string>("");
+
+  // Contador reactivo que se incrementa cada vez que SQLite confirma una descarga o limpieza
+  const [versionDatos, setVersionDatos] = useState<number>(0);
 
   const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
     tareas: [],
@@ -57,11 +60,17 @@ export default function App() {
     });
     const unlistenGeo = listen("geo:catalog_ready", () => {
       cargarEntidadesLocales();
+      refrescarEstadoHud();
+    });
+    const unlistenData = listen("data:updated", () => {
+      refrescarEstadoHud();
+      setVersionDatos((v) => v + 1);
     });
 
     return () => {
       unlistenHud.then((f) => f());
       unlistenGeo.then((f) => f());
+      unlistenData.then((f) => f());
     };
   }, []);
 
@@ -76,7 +85,6 @@ export default function App() {
     })
       .then((lista) => {
         setMunicipiosEstado(lista);
-        // Al cambiar de estado, dejar por default todos sus municipios seleccionados y colapsados
         setTodosLosMunicipios(true);
         setMunicipiosManuales(lista.map((m) => m.cvegeo));
         setBusquedaMun("");
@@ -110,7 +118,7 @@ export default function App() {
     await invoke("sincronizar_catalogo_geo_inegi");
   }
 
-  // Construye la lista final de destinos geográficos sin obligar a desplegar los municipios
+  // Lista de destinos geográficos compartida entre Descarga y Consulta
   const destinosResueltos: DestinoGeo[] = useMemo(() => {
     if (cveEntActiva === "00") {
       return [
@@ -241,9 +249,9 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-6 overflow-y-auto space-y-5">
-          {vistaActiva === "DESCARGAR" ? (
+          {/* El Filtro de Ámbito Geográfico y Fuente es COMPARTIDO entre Descargar y Consultar */}
+          {(vistaActiva === "DESCARGAR" || vistaActiva === "CONSULTA") && (
             <>
-              {/* Selector Geográfico Compacto (Todos los municipios marcados por default sin solapamiento) */}
               <div className="bg-[#111726] border border-slate-800 rounded-lg p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[280px]">
@@ -296,14 +304,13 @@ export default function App() {
                   </div>
 
                   <div className="text-xs font-mono text-slate-400">
-                    Destinos activos en lote:{" "}
+                    Locaciones filtradas:{" "}
                     <strong className="text-emerald-400">
                       {destinosResueltos.length}
                     </strong>
                   </div>
                 </div>
 
-                {/* Solo si el usuario desmarca "Todos los municipios" se muestra un selector compacto con buscador */}
                 {cveEntActiva !== "00" && !todosLosMunicipios && (
                   <div className="pt-3 border-t border-slate-800 space-y-2">
                     <div className="flex items-center justify-between gap-3">
@@ -363,7 +370,7 @@ export default function App() {
                 )}
               </div>
 
-              {/* Pestañas de Fuente: CPV vs SAIC */}
+              {/* Pestañas de Tabla / Fuente: CPV vs SAIC */}
               <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
                 <button
                   onClick={() => setFuenteActiva("CPV")}
@@ -386,33 +393,33 @@ export default function App() {
                   Censos Económicos (SAIC / SCIAN)
                 </button>
               </div>
-
-              {fuenteActiva === "CPV" ? (
-                <CpvModule
-                  destinos={destinosResueltos}
-                  setLlavesCpv={setLlavesCpv}
-                  onAbrirHud={() => setHudAbierto(true)}
-                />
-              ) : (
-                <SaicModule
-                  destinos={destinosResueltos}
-                  setLlavesSaic={setLlavesSaic}
-                  onAbrirHud={() => setHudAbierto(true)}
-                />
-              )}
             </>
+          )}
+
+          {vistaActiva === "DESCARGAR" ? (
+            fuenteActiva === "CPV" ? (
+              <CpvModule
+                destinos={destinosResueltos}
+                setLlavesCpv={setLlavesCpv}
+                onAbrirHud={() => setHudAbierto(true)}
+              />
+            ) : (
+              <SaicModule
+                destinos={destinosResueltos}
+                setLlavesSaic={setLlavesSaic}
+                onAbrirHud={() => setHudAbierto(true)}
+              />
+            )
           ) : vistaActiva === "CONSULTA" ? (
             <QueryBuilderModule
+              fuenteActiva={fuenteActiva}
+              cveEntActiva={cveEntActiva}
               destinosActivos={destinosResueltos}
-              entidades={entidades}
+              versionDatos={versionDatos}
             />
           ) : vistaActiva === "CONFIGURACION" ? (
             <ConfigModule />
-          ) : (
-            <div className="max-w-xl mx-auto mt-20 text-center text-slate-500">
-              Selecciona una opción del menú lateral.
-            </div>
-          )}
+          ) : null}
         </main>
       </div>
 
