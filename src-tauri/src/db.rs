@@ -792,25 +792,26 @@ pub fn ejecutar_consulta_analitica_db(
 
 // === LIMPIEZA DE BASE DE DATOS (POR ESTADO, POR MUNICIPIO O TOTAL) ===
 
-/// Elimina todos los datos descargados (CPV y SAIC) de una Entidad Federativa específica (incluyendo sus municipios)
 pub fn limpiar_datos_por_estado_db(db_path: &PathBuf, cve_ent: &str) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction()?;
     let borrados_cpv = tx.execute(
-        "DELETE FROM cpv_demografia WHERE cve_ent = ?1",
+        "DELETE FROM cpv_demografia WHERE cve_ent = ?1 OR cvegeo = ?1",
         params![cve_ent],
     )?;
     let borrados_saic = tx.execute(
-        "DELETE FROM saic_economia WHERE cve_ent = ?1",
+        "DELETE FROM saic_economia WHERE cve_ent = ?1 OR cvegeo = ?1",
         params![cve_ent],
     )?;
     tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     Ok(borrados_cpv + borrados_saic)
 }
 
-/// Elimina todos los datos descargados (CPV y SAIC) de un Municipio específico (`cvegeo` de 5 dígitos)
 pub fn limpiar_datos_por_municipio_db(db_path: &PathBuf, cvegeo: &str) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let tx = conn.transaction()?;
     let borrados_cpv = tx.execute(
         "DELETE FROM cpv_demografia WHERE cvegeo = ?1",
@@ -821,18 +822,19 @@ pub fn limpiar_datos_por_municipio_db(db_path: &PathBuf, cvegeo: &str) -> Result
         params![cvegeo],
     )?;
     tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     Ok(borrados_cpv + borrados_saic)
 }
 
-/// Limpia totalmente la base de datos local (opcionalmente conservando el catálogo geográfico, pero preservando siempre el Token en sys_config)
 pub fn limpiar_base_datos_total_db(
     db_path: &PathBuf,
     incluir_catalogos_geo_y_scian: bool,
 ) -> Result<usize> {
     let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-    let tx = conn.transaction()?;
 
+    let tx = conn.transaction()?;
     let mut total = 0;
     total += tx.execute("DELETE FROM cpv_demografia", [])?;
     total += tx.execute("DELETE FROM saic_economia", [])?;
@@ -844,7 +846,9 @@ pub fn limpiar_base_datos_total_db(
     }
 
     tx.commit()?;
-    conn.execute_batch("PRAGMA foreign_keys = ON; VACUUM;")?;
+
+    // En modo WAL, wal_checkpoint(TRUNCATE) libera el espacio y sincroniza el disco sin bloquear la UI
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
     Ok(total)
 }
 
@@ -957,7 +961,12 @@ pub fn consultar_cpv_dinamico_db(
             continue;
         }
         if !set_ind.is_empty() && !set_ind.contains(r.indicador_id.as_str()) {
-            continue;
+            let coincide_directo = set_ind.contains(r.indicador_id.as_str());
+            let coincide_rangos = set_ind.contains("RANGOS_EDAD_4")
+                && r.indicador_id.starts_with("RANGOS_EDAD_4:");
+            if !coincide_directo && !coincide_rangos {
+                continue;
+            }
         }
         lista.push(r);
     }

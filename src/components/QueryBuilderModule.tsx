@@ -39,7 +39,7 @@ const INDICADORES_CPV = [
   { id: "1002000001", descripcion: "Población total" },
   { id: "1002000002", descripcion: "Población total hombres" },
   { id: "1002000003", descripcion: "Población total mujeres" },
-  { id: "1002000041", descripcion: "Total de viviendas particulares habitadas" },
+  { id: "RANGOS_EDAD_4", descripcion: "Población total en rango de 4 años" },
 ];
 
 const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];

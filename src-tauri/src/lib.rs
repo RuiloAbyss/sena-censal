@@ -646,6 +646,12 @@ fn limpiar_bd_total(
 ) -> Result<usize, String> {
     let borrados = db::limpiar_base_datos_total_db(&state.db_path, incluir_catalogos)
         .map_err(|e| e.to_string())?;
+
+    // Limpiar tareas viejas del HUD para que no queden estados anteriores
+    if let Ok(mut g) = state.tareas.lock() {
+        g.clear();
+    }
+
     emitir_hud(&app, &state.db_path, &state.tareas);
     if incluir_catalogos {
         let _ = app.emit("geo:catalog_ready", ());

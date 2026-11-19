@@ -115,10 +115,17 @@ export default function ConfigModule() {
 
   async function handleLimpiarBaseDatosTotal() {
     setMensajeLimpieza("");
+    setErrorPrueba("");
     try {
       const n = await invoke<number>("limpiar_bd_total", {
         incluirCatalogos: incluirCatalogosEnPurga,
       });
+      if (incluirCatalogosEnPurga) {
+        setEntidades([]);
+        setMunicipios([]);
+        setCveEntLimpiar("");
+        setCvegeoMunLimpiar("");
+      }
       setMensajeLimpieza(
         `Limpieza total completada: ${n} registros eliminados de SQLite (el Token se conservó intacto).`
       );

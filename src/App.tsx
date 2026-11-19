@@ -96,7 +96,11 @@ export default function App() {
     try {
       const lista = await invoke<EntidadGeo[]>("obtener_entidades_locales");
       setEntidades(lista);
-      if (lista.length > 0 && cveEntActiva === "00") {
+      if (lista.length === 0) {
+        setCveEntActiva("00");
+        setMunicipiosEstado([]);
+        setMunicipiosManuales([]);
+      } else if (cveEntActiva === "00") {
         setCveEntActiva(lista[0].cve_ent);
       }
     } catch (e) {
