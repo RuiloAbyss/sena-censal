@@ -79,13 +79,22 @@ fn extraer_scian_de_texto_inegi(texto_api: &str) -> Option<(String, String)> {
     None
 }
 
+/// Inserta un código SCIAN y sus ancestros usando exclusivamente los nombres provenientes de la API del INEGI.
+/// Si un nodo intermedio (3d, 4d, 5d) aún no ha sido recibido directamente desde los clasificadores padres,
+/// hereda el nombre de su industria padre registrada desde la API (sin cadenas hardcodeadas).
 fn insertar_con_ancestros(
     mapa: &mut BTreeMap<String, ItemCatalogoScian>,
+    nombres_oficiales_api: &mut BTreeMap<String, String>,
     periodo: i32,
     codigo: String,
     descripcion: String,
     indicador_id: String,
 ) {
+    let desc_limpia = descripcion.trim().to_string();
+    if !desc_limpia.is_empty() {
+        nombres_oficiales_api.insert(codigo.clone(), desc_limpia.clone());
+    }
+
     if codigo == "31-33" || codigo == "48-49" || codigo.len() == 2 || codigo.starts_with("CE-") {
         let (niv, pad) = deducir_jerarquia_scian(&codigo);
         mapa.insert(
@@ -94,7 +103,7 @@ fn insertar_con_ancestros(
                 periodo,
                 codigo_scian: codigo,
                 codigo_padre: pad,
-                descripcion_scian: descripcion,
+                descripcion_scian: desc_limpia,
                 nivel: niv,
                 indicador_id,
             },
@@ -109,12 +118,19 @@ fn insertar_con_ancestros(
         _ => pref2.to_string(),
     };
 
+    // Resolver el nombre del sector padre desde lo descargado en la API (o la descripción entrante)
+    let nombre_sector_api = nombres_oficiales_api
+        .get(&raiz_2d)
+        .or_else(|| nombres_oficiales_api.get(pref2))
+        .cloned()
+        .unwrap_or_else(|| desc_limpia.clone());
+
     mapa.entry(raiz_2d.clone())
         .or_insert_with(|| ItemCatalogoScian {
             periodo,
-            codigo_scian: raiz_2d,
+            codigo_scian: raiz_2d.clone(),
             codigo_padre: String::new(),
-            descripcion_scian: format!("Sector SCIAN {}", pref2),
+            descripcion_scian: nombre_sector_api.clone(),
             nivel: 2,
             indicador_id: indicador_id.clone(),
         });
@@ -124,29 +140,41 @@ fn insertar_con_ancestros(
         let (niv, pad) = deducir_jerarquia_scian(&sub_cod);
         let es_hoja = lon == codigo.len();
 
+        // Buscar el nombre oficial descargado de la API para este código; si no existe aún,
+        // heredar el nombre oficial de su padre inmediato ya descargado de la API
+        let nombre_heredado_padre = nombres_oficiales_api
+            .get(&sub_cod)
+            .or_else(|| nombres_oficiales_api.get(&pad))
+            .cloned()
+            .unwrap_or_else(|| nombre_sector_api.clone());
+
+        let nombre_nodo = if es_hoja {
+            desc_limpia.clone()
+        } else {
+            nombre_heredado_padre
+        };
+
         let entrada = mapa
             .entry(sub_cod.clone())
             .or_insert_with(|| ItemCatalogoScian {
                 periodo,
                 codigo_scian: sub_cod.clone(),
                 codigo_padre: pad,
-                descripcion_scian: if es_hoja {
-                    descripcion.clone()
-                } else {
-                    format!("Subsector/Rama SCIAN {}", sub_cod)
-                },
+                descripcion_scian: nombre_nodo.clone(),
                 nivel: niv,
                 indicador_id: indicador_id.clone(),
             });
 
-        if es_hoja {
-            entrada.descripcion_scian = descripcion.clone();
+        // Si tenemos el nombre directo desde la API para este nivel, actualizarlo siempre
+        if es_hoja || nombres_oficiales_api.contains_key(&sub_cod) {
+            entrada.descripcion_scian = nombre_nodo;
             entrada.indicador_id = indicador_id.clone();
         }
     }
 }
 
-/// Descarga el catálogo completo de actividades económicas (2 a 6 dígitos) para el periodo indicado
+/// Descarga el catálogo completo de actividades económicas SCIAN (2 a 6 dígitos) y sus nombres oficiales
+/// directamente desde los clasificadores y endpoints de la API del INEGI (sin nombres hardcodeados).
 pub async fn descargar_catalogo_scian_api_por_periodo(
     db_path: &PathBuf,
     periodo: i32,
@@ -154,14 +182,57 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
     let token = obtener_token_inegi(db_path)?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(25))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
         .map_err(|e| format!("Error creando cliente HTTP: {}", e))?;
 
     let mut mapa_scian: BTreeMap<String, ItemCatalogoScian> = BTreeMap::new();
+    let mut nombres_oficiales_api: BTreeMap<String, String> = BTreeMap::new();
 
-    // 1. Escanear indicadores de Censos Económicos en BISE (familia 530000xxxx)
+    // 1. Consultar PRIMERO los clasificadores jerárquicos oficiales del INEGI (CL_TOPIC en BIE-BISE y BISE)
+    // para poblar los nombres reales de Sectores (2d), Subsectores (3d) y Ramas (4d) directamente de la API.
+    for banco in ["BIE-BISE", "BISE"] {
+        let url_cl_topic = format!(
+            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_TOPIC/null/es/{}/2.0/{}?type=json",
+            banco, token
+        );
+
+        if let Ok(resp) = client
+            .get(&url_cl_topic)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        if let Some(codes) = val.get("CODE").and_then(|c| c.as_array()) {
+                            for item in codes {
+                                let desc = item
+                                    .get("Description")
+                                    .and_then(|d| d.as_str())
+                                    .unwrap_or("");
+
+                                if let Some((cod, nom)) = extraer_scian_de_texto_inegi(desc) {
+                                    insertar_con_ancestros(
+                                        &mut mapa_scian,
+                                        &mut nombres_oficiales_api,
+                                        periodo,
+                                        cod,
+                                        nom,
+                                        "5300000018".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Consultar los indicadores de Censos Económicos en BISE (familia 530000xxxx)
     for num in 1..=60 {
         let ind_id = format!("530000{:04}", num);
         let url_cl = format!(
@@ -191,6 +262,7 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
                                 {
                                     insertar_con_ancestros(
                                         &mut mapa_scian,
+                                        &mut nombres_oficiales_api,
                                         periodo,
                                         cod,
                                         nom,
@@ -218,45 +290,8 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
         }
     }
 
-    // 2. Consultar clasificador de temas y ramas en BIE-BISE (CL_TOPIC)
-    let url_cl_topic = format!(
-        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_TOPIC/null/es/BIE-BISE/2.0/{}?type=json",
-        token
-    );
-
-    if let Ok(resp) = client
-        .get(&url_cl_topic)
-        .header("Accept", "application/json")
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(txt) = resp.text().await {
-                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                    if let Some(codes) = val.get("CODE").and_then(|c| c.as_array()) {
-                        for item in codes {
-                            let desc = item
-                                .get("Description")
-                                .and_then(|d| d.as_str())
-                                .unwrap_or("");
-
-                            if let Some((cod, nom)) = extraer_scian_de_texto_inegi(desc) {
-                                insertar_con_ancestros(
-                                    &mut mapa_scian,
-                                    periodo,
-                                    cod,
-                                    nom,
-                                    "5300000018".to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Barrido exhaustivo de ramas hijo (3 a 6 dígitos) por sector
+    // 3. Barrido de clases desagregadas (3 a 6 dígitos) por sector usando comodín jerárquico
+    // heredando los nombres oficiales de industria padre obtenidos de la API
     let sectores_barrido = [
         "11", "21", "22", "23", "31", "32", "33", "43", "46", "48", "49", "51", "52", "53", "54",
         "55", "56", "61", "62", "71", "72", "81",
@@ -264,7 +299,7 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
 
     for sector in sectores_barrido {
         let url_hijos = format!(
-            "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/{}/00/0/0/0/0/0/0/0/0/1/250/0/{}",
+            "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/{}/00/0/0/0/0/0/0/0/0/1/200/0/{}",
             sector, token
         );
 
@@ -298,6 +333,7 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
                             {
                                 insertar_con_ancestros(
                                     &mut mapa_scian,
+                                    &mut nombres_oficiales_api,
                                     periodo,
                                     cod_hijo,
                                     desc_hijo,
@@ -311,9 +347,22 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
         }
     }
 
+    // 4. Segunda pasada de propagación: si algún padre oficial se descargó después de un hijo,
+    // actualizar cualquier nodo intermedio con el nombre oficial de su ancestro directo en la API
+    let claves_existentes: Vec<String> = mapa_scian.keys().cloned().collect();
+    for clave in claves_existentes {
+        if let Some(item) = mapa_scian.get_mut(&clave) {
+            if !nombres_oficiales_api.contains_key(&clave) && !item.codigo_padre.is_empty() {
+                if let Some(nombre_padre) = nombres_oficiales_api.get(&item.codigo_padre) {
+                    item.descripcion_scian = nombre_padre.clone();
+                }
+            }
+        }
+    }
+
     if mapa_scian.is_empty() {
         return Err(format!(
-            "No se pudieron obtener las actividades económicas para el periodo {}. Verifica el Token en '4. Configuración'.",
+            "No se pudieron obtener las actividades económicas para el periodo {}. Verifica el Token en 'Configuración'.",
             periodo
         ));
     }
@@ -321,10 +370,7 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
     Ok(mapa_scian.into_values().collect())
 }
 
-/// Descarga en LOTE todas las actividades SCIAN seleccionadas para un destino geográfico:
-/// 1. Agrupa las claves SCIAN separadas por comas en `Cuantificar` (lotes de 25 claves por petición).
-/// 2. Usa comodín jerárquico (`0` = `/*`) en `BuscarAreaAct` por prefijo padre (ej. `3116/*`).
-/// 3. Consulta `BISE 2.0` una única vez por indicador distinto y solo marca confidencialidad si viene reservado explícitamente.
+/// Descarga en LOTE todas las actividades SCIAN seleccionadas para un destino geográfico
 pub async fn descargar_lote_saic_por_destino(
     db_path: &PathBuf,
     destino: &DestinoGeo,
@@ -348,9 +394,7 @@ pub async fn descargar_lote_saic_por_destino(
         destino.cvegeo.clone()
     };
 
-    // =========================================================================
-    // PASO 1: CONSULTA MASIVA EN LOTE (CLAVES SEPARADAS POR COMA EN CUANTIFICAR)
-    // =========================================================================
+    // PASO 1: CONSULTA MASIVA EN LOTE (TODAS LAS CLAVES JUNTAS SEPARADAS POR COMA)
     let claves_limpias: Vec<String> = actividades
         .iter()
         .filter(|a| !a.codigo_scian.starts_with("CE-"))
@@ -429,9 +473,7 @@ pub async fn descargar_lote_saic_por_destino(
         }
     }
 
-    // =========================================================================
     // PASO 2: COMODÍN JERÁRQUICO (TIPO 3116/*) EN BuscarAreaAct POR PREFIJO PADRE
-    // =========================================================================
     if conteos_por_scian.is_empty() {
         let mut prefijos_padres: Vec<String> = actividades
             .iter()
@@ -446,7 +488,6 @@ pub async fn descargar_lote_saic_por_destino(
                     c[0..2.min(c.len())].to_string()
                 }
             })
-            .filter(|p| p.len() >= 2)
             .collect();
         prefijos_padres.sort();
         prefijos_padres.dedup();
@@ -463,9 +504,9 @@ pub async fn descargar_lote_saic_por_destino(
         };
 
         for pref in prefijos_padres {
-            let sec = pref.get(0..2).unwrap_or("0");
-            let subsec = pref.get(0..3).unwrap_or("0");
-            let rama = pref.get(0..4).unwrap_or("0");
+            let sec = &pref[0..2];
+            let subsec = if pref.len() >= 3 { &pref[0..3] } else { "0" };
+            let rama = if pref.len() >= 4 { &pref[0..4] } else { "0" };
 
             let url_wildcard = format!(
                 "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/{}/{}/0/0/0/{}/{}/{}/0/0/1/500/0/{}",
@@ -501,8 +542,7 @@ pub async fn descargar_lote_saic_por_destino(
                                 {
                                     for lon in 2..=cod_6d.len() {
                                         let sub = cod_6d[0..lon].to_string();
-                                        let e =
-                                            conteos_por_scian.entry(sub).or_insert((0.0, false));
+                                        let e = conteos_por_scian.entry(sub).or_insert((0.0, false));
                                         e.0 += 1.0;
                                     }
                                     if cod_6d.starts_with("31")
@@ -529,9 +569,7 @@ pub async fn descargar_lote_saic_por_destino(
         }
     }
 
-    // =========================================================================
-    // PASO 3: CONSULTA EN BANCO DE INDICADORES (BISE 2.0) POR INDICADOR ÚNICO
-    // =========================================================================
+    // PASO 3: CONSULTA EN BANCO DE INDICADORES (BISE 2.0) UNA SOLA VEZ POR INDICADOR ÚNICO
     let mut cache_bise: BTreeMap<String, Vec<(i32, f64, bool)>> = BTreeMap::new();
     let mut indicadores_unicos: Vec<String> =
         actividades.iter().map(|a| a.indicador_id.clone()).collect();
@@ -567,20 +605,11 @@ pub async fn descargar_lote_saic_por_destino(
                     {
                         let mut serie_obs = Vec::new();
                         for obs in obs_arr {
-                            let tp = obs
-                                .get("TIME_PERIOD")
-                                .and_then(|p| p.as_str())
-                                .unwrap_or("");
+                            let tp = obs.get("TIME_PERIOD").and_then(|p| p.as_str()).unwrap_or("");
                             let anio_str = tp.trim().split('/').next().unwrap_or("");
                             if let Ok(anio) = anio_str.parse::<i32>() {
-                                let raw_val = obs
-                                    .get("OBS_VALUE")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("");
-                                let exc_val = obs
-                                    .get("OBS_EXCEPTION")
-                                    .and_then(|e| e.as_str())
-                                    .unwrap_or("");
+                                let raw_val = obs.get("OBS_VALUE").and_then(|v| v.as_str()).unwrap_or("");
+                                let exc_val = obs.get("OBS_EXCEPTION").and_then(|e| e.as_str()).unwrap_or("");
                                 let limpio = raw_val.trim().replace(',', "");
 
                                 let es_conf = limpio == "*"
@@ -606,9 +635,7 @@ pub async fn descargar_lote_saic_por_destino(
         }
     }
 
-    // =========================================================================
     // PASO 4: CONSTRUIR LOS REGISTROS FINALES PARA CADA ACTIVIDAD DEL LOTE
-    // =========================================================================
     for act in actividades {
         let clave_busq = act
             .codigo_scian
