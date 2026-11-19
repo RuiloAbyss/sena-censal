@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ const LISTA_IDS_RANGOS_EDAD_4: &[&str] = &[
     "1002000091", "1002000094", "1002000097", "1002000100", "1002000103",
     "1002000106", "1002000109", "1002000112", "1002000115", "1002000118",
 ];
+
+static CACHE_NOMBRES_RANGOS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn normalizar_geo_bise(cvegeo: &str) -> &str {
     let limpio = cvegeo.trim();
@@ -58,36 +61,46 @@ fn parsear_anio_obs(obs: &Value) -> Option<i32> {
     None
 }
 
-/// Obtiene los nombres oficiales de los 20 indicadores directamente desde CL_INDICATOR
+/// Obtiene los nombres oficiales de los 20 indicadores consultando CL_INDICATOR individualmente
+/// y los guarda en caché en memoria para no repetir peticiones por cada municipio.
 async fn obtener_nombres_rangos_bise(
     client: &reqwest::Client,
     token: &str,
 ) -> HashMap<String, String> {
-    let mut mapa = HashMap::new();
-    let ids_csv = LISTA_IDS_RANGOS_EDAD_4.join(",");
-    let url_cl = format!(
-        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
-        ids_csv, token
-    );
+    let cache = CACHE_NOMBRES_RANGOS.get_or_init(|| Mutex::new(HashMap::new()));
 
-    if let Ok(resp) = client.get(&url_cl).send().await {
-        if resp.status().is_success() {
-            if let Ok(txt) = resp.text().await {
-                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                    if let Some(codes) = val.get("CODE").and_then(|c| c.as_array()) {
-                        for item in codes {
-                            let id = item
-                                .get("value")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim();
-                            let desc = item
-                                .get("Description")
-                                .and_then(|d| d.as_str())
-                                .unwrap_or("")
-                                .trim();
-                            if !id.is_empty() && !desc.is_empty() {
-                                mapa.insert(id.to_string(), desc.to_string());
+    if let Ok(guard) = cache.lock() {
+        if guard.len() >= LISTA_IDS_RANGOS_EDAD_4.len() {
+            return guard.clone();
+        }
+    }
+
+    let mut mapa = HashMap::new();
+
+    for &ind_id in LISTA_IDS_RANGOS_EDAD_4 {
+        let url_cl = format!(
+            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
+            ind_id, token
+        );
+
+        if let Ok(resp) = client.get(&url_cl).send().await {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        if let Some(desc) = val
+                            .get("CODE")
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|f| {
+                                f.get("Description")
+                                    .or_else(|| f.get("DESCRIPTION"))
+                                    .or_else(|| f.get("description"))
+                            })
+                            .and_then(|d| d.as_str())
+                        {
+                            let limpia = desc.trim().to_string();
+                            if !limpia.is_empty() {
+                                mapa.insert(ind_id.to_string(), limpia);
                             }
                         }
                     }
@@ -95,10 +108,17 @@ async fn obtener_nombres_rangos_bise(
             }
         }
     }
+
+    if !mapa.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = mapa.clone();
+        }
+    }
+
     mapa
 }
 
-/// Parsea el JSON de BISE 2.0 para una o varias series de rangos de edad
+/// Parsea el JSON de BISE 2.0 usando el nombre oficial de cada rango de edad
 fn extraer_series_rangos(
     body: &str,
     destino: &DestinoGeo,
@@ -123,15 +143,11 @@ fn extraer_series_rangos(
                 continue;
             }
 
-            let desc_rango = nombres_oficiales
+            // Usar directamente la descripción oficial del INEGI (ej. "Población total de 0 a 4 años")
+            let nombre_rango = nombres_oficiales
                 .get(ind_id)
-                .map(|s| s.as_str())
-                .unwrap_or(ind_id);
-
-            let nombre_compuesto = format!(
-                "Población total en rango de 4 años ({})",
-                desc_rango
-            );
+                .cloned()
+                .unwrap_or_else(|| format!("Rango de edad ({})", ind_id));
 
             if let Some(observaciones) = serie.get("OBSERVATIONS").and_then(|o| o.as_array()) {
                 for obs in observaciones {
@@ -144,7 +160,7 @@ fn extraer_series_rangos(
                                     cve_mun: destino.cve_mun.clone(),
                                     nomgeo: destino.nomgeo.clone(),
                                     indicador_id: format!("RANGOS_EDAD_4:{}", ind_id),
-                                    indicador_nombre: nombre_compuesto.clone(),
+                                    indicador_nombre: nombre_rango.clone(),
                                     periodo: anio,
                                     valor: valor_num,
                                 });
@@ -179,7 +195,6 @@ pub async fn descargar_cpv_real_por_destino(
         let nombres_oficiales = obtener_nombres_rangos_bise(&client, &token).await;
         let ids_csv = LISTA_IDS_RANGOS_EDAD_4.join(",");
 
-        // 1. Intentar primero el lote completo con serie histórica (/false/) y, si falla o viene vacío, con último dato (/true/)
         for solo_reciente in ["false", "true"] {
             let url_lote = format!(
                 "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/{}/BISE/2.0/{}?type=json",
@@ -208,7 +223,6 @@ pub async fn descargar_cpv_real_por_destino(
             }
         }
 
-        // 2. Respaldo indicador por indicador probando /false/ y luego /true/
         let mut resultados_fallback = Vec::new();
         for &ind_id in LISTA_IDS_RANGOS_EDAD_4 {
             for solo_reciente in ["false", "true"] {
