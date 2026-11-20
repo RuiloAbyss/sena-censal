@@ -36,7 +36,8 @@ struct PaqueteEstadoSAIC {
     periodos_disponibles: Vec<i32>,
 }
 
-static CACHE_PAQUETES_ESTADO: OnceLock<Mutex<HashMap<String, PaqueteEstadoSAIC>>> =
+/// Caché en memoria separada por (cve_ent, anio_paquete)
+static CACHE_PAQUETES_ESTADO: OnceLock<Mutex<HashMap<(String, i32), PaqueteEstadoSAIC>>> =
     OnceLock::new();
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -193,30 +194,22 @@ fn construir_cliente_inegi() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Error inicializando cliente HTTP: {}", e))
 }
 
-fn construir_urls_candidatas(cve_ent: &str, periodo_preferido: i32) -> Vec<String> {
+fn construir_urls_candidatas_anio(cve_ent: &str, anio_paquete: i32) -> Vec<String> {
     let tags = abreviaturas_entidad(cve_ent);
-    let anios_orden = if periodo_preferido <= 2019 {
-        vec![2019, 2024]
-    } else {
-        vec![2024, 2019]
-    };
-
     let mut urls = Vec::new();
-    for anio in anios_orden {
-        for tag in tags {
-            urls.push(format!(
-                "https://www.inegi.org.mx/contenidos/programas/ce/{}/Datosabiertos/ce{}_{}_csv.zip",
-                anio, anio, tag
-            ));
-            urls.push(format!(
-                "https://www.inegi.org.mx/contenidos/programas/ce/{}/datosabiertos/ce{}_{}_csv.zip",
-                anio, anio, tag
-            ));
-            urls.push(format!(
-                "https://www.inegi.org.mx/contenidos/programas/ce/{}/Datosabiertos/ce{}_{}.zip",
-                anio, anio, tag
-            ));
-        }
+    for tag in tags {
+        urls.push(format!(
+            "https://www.inegi.org.mx/contenidos/programas/ce/{}/Datosabiertos/ce{}_{}_csv.zip",
+            anio_paquete, anio_paquete, tag
+        ));
+        urls.push(format!(
+            "https://www.inegi.org.mx/contenidos/programas/ce/{}/datosabiertos/ce{}_{}_csv.zip",
+            anio_paquete, anio_paquete, tag
+        ));
+        urls.push(format!(
+            "https://www.inegi.org.mx/contenidos/programas/ce/{}/Datosabiertos/ce{}_{}.zip",
+            anio_paquete, anio_paquete, tag
+        ));
     }
     urls
 }
@@ -313,7 +306,6 @@ async fn intentar_descarga_url(
                 }
                 diagnostico.push(format!("{} -> contenido no ZIP", url));
             } else if status.as_u16() == 403 {
-                // Respaldo automático con curl nativo ante bloqueo WAF (HTTP 403)
                 if let Some(bytes_curl) = intentar_curl_zip(url, ruta_tmp) {
                     return Some(bytes_curl);
                 }
@@ -329,17 +321,23 @@ async fn intentar_descarga_url(
     None
 }
 
-/// Descarga el ZIP oficial de Datos Abiertos del INEGI para una entidad usando GET directo
-/// (sin HEAD) y lo guarda en caché local en disco.
+/// Descarga el ZIP de Datos Abiertos del año exacto (2024 o 2019) para una entidad
+/// y lo almacena en caché como `ce_{anio}_{ent}.zip` para no mezclar versiones.
 async fn obtener_bytes_zip_entidad(
     db_path: &PathBuf,
     cve_ent: &str,
-    periodo_preferido: i32,
-) -> Result<Vec<u8>, String> {
+    anio_objetivo: i32,
+) -> Result<(Vec<u8>, i32), String> {
     let ent_limpia = if cve_ent.trim().is_empty() {
         "01"
     } else {
         cve_ent.trim()
+    };
+
+    let anios_intento = if anio_objetivo >= 2024 {
+        vec![2024, 2019]
+    } else {
+        vec![2019, 2024]
     };
 
     let cache_dir = db_path
@@ -347,36 +345,42 @@ async fn obtener_bytes_zip_entidad(
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("cache_saic_zip");
     let _ = fs::create_dir_all(&cache_dir);
-    let ruta_zip = cache_dir.join(format!("ce_{}.zip", ent_limpia));
-    let ruta_tmp = cache_dir.join(format!("ce_{}.tmp", ent_limpia));
 
-    if let Ok(bytes_locales) = fs::read(&ruta_zip) {
+    // 1. Revisar primero si el año exacto pedido ya está en caché en disco
+    let anio_principal = anios_intento[0];
+    let ruta_exacta = cache_dir.join(format!("ce_{}_{}.zip", anio_principal, ent_limpia));
+    if let Ok(bytes_locales) = fs::read(&ruta_exacta) {
         if bytes_locales.len() > 128 && bytes_locales.starts_with(b"PK\x03\x04") {
-            return Ok(bytes_locales);
+            return Ok((bytes_locales, anio_principal));
         }
     }
 
     let client = construir_cliente_inegi()?;
     let mut diagnostico = Vec::new();
 
-    // 1. Intento directo por GET en las rutas oficiales de CE 2019 y CE 2024
-    for url in construir_urls_candidatas(ent_limpia, periodo_preferido) {
-        if let Some(vec_bytes) =
-            intentar_descarga_url(&client, &url, &ruta_tmp, &mut diagnostico).await
-        {
-            let _ = fs::write(&ruta_zip, &vec_bytes);
-            let _ = fs::remove_file(&ruta_tmp);
-            return Ok(vec_bytes);
-        }
-    }
+    for anio in anios_intento {
+        let ruta_zip = cache_dir.join(format!("ce_{}_{}.zip", anio, ent_limpia));
+        let ruta_tmp = cache_dir.join(format!("ce_{}_{}.tmp", anio, ent_limpia));
 
-    // 2. Descubrimiento dinámico de enlaces .zip desde los portales oficiales de CE 2019 / CE 2024
-    let tags = abreviaturas_entidad(ent_limpia);
-    for pagina in [
-        "https://www.inegi.org.mx/programas/ce/2019/",
-        "https://www.inegi.org.mx/programas/ce/2024/",
-    ] {
-        if let Ok(resp) = client.get(pagina).send().await {
+        if let Ok(bytes_locales) = fs::read(&ruta_zip) {
+            if bytes_locales.len() > 128 && bytes_locales.starts_with(b"PK\x03\x04") {
+                return Ok((bytes_locales, anio));
+            }
+        }
+
+        for url in construir_urls_candidatas_anio(ent_limpia, anio) {
+            if let Some(vec_bytes) =
+                intentar_descarga_url(&client, &url, &ruta_tmp, &mut diagnostico).await
+            {
+                let _ = fs::write(&ruta_zip, &vec_bytes);
+                let _ = fs::remove_file(&ruta_tmp);
+                return Ok((vec_bytes, anio));
+            }
+        }
+
+        let pagina = format!("https://www.inegi.org.mx/programas/ce/{}/", anio);
+        let tags = abreviaturas_entidad(ent_limpia);
+        if let Ok(resp) = client.get(&pagina).send().await {
             if resp.status().is_success() {
                 if let Ok(html) = resp.text().await {
                     for url_zip in extraer_links_zip_de_html(&html, tags) {
@@ -386,7 +390,7 @@ async fn obtener_bytes_zip_entidad(
                         {
                             let _ = fs::write(&ruta_zip, &vec_bytes);
                             let _ = fs::remove_file(&ruta_tmp);
-                            return Ok(vec_bytes);
+                            return Ok((vec_bytes, anio));
                         }
                     }
                 }
@@ -413,7 +417,7 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
         .map_err(|e| format!("El archivo descargado del INEGI no es un ZIP válido: {}", e))?;
 
     let mut catalogo_nombres: BTreeMap<String, String> = BTreeMap::new();
-    let mut por_cvegeo: HashMap<String, Vec<FilaDatosAbiertos>> = HashMap::new();
+    let mut mapa_dedup: HashMap<(String, String, i32), FilaDatosAbiertos> = HashMap::new();
     let mut periodos_set: HashSet<i32> = HashSet::new();
 
     // 1. Leer catálogos oficiales dentro del ZIP (catalogos/*.csv o tc_*.csv)
@@ -468,7 +472,7 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
         }
     }
 
-    // 2. Leer tablas principales (conjunto_de_datos/*.csv)
+    // 2. Leer únicamente la tabla principal de conjunto_de_datos (excluyendo tablas auxiliares)
     for i in 0..archive.len() {
         let Ok(mut file) = archive.by_index(i) else {
             continue;
@@ -479,6 +483,9 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
             || nombre.contains("tc_")
             || nombre.contains("diccionario")
             || nombre.contains("metadato")
+            || nombre.contains("estratos")
+            || nombre.contains("ageb")
+            || nombre.contains("manzana")
         {
             continue;
         }
@@ -543,7 +550,8 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
 
             if let Some(i_est) = idx_estrato {
                 let est = rec.get(i_est).unwrap_or("").trim();
-                if !est.is_empty() && est != "0" && !est.eq_ignore_ascii_case("total") {
+                if !est.is_empty() && est != "0" && est != "00" && !est.eq_ignore_ascii_case("total")
+                {
                     continue;
                 }
             }
@@ -612,27 +620,44 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
                 .entry(cod.to_string())
                 .or_insert_with(|| format!("Actividad SCIAN {}", cod));
 
-            por_cvegeo
-                .entry(cvegeo.clone())
-                .or_default()
-                .push(FilaDatosAbiertos {
-                    cvegeo,
-                    cve_ent,
-                    cve_mun,
-                    codigo_scian: cod.to_string(),
-                    periodo,
-                    unidades_economicas: ue,
-                    personal_ocupado: po,
-                    es_confidencial,
-                });
+            let fila = FilaDatosAbiertos {
+                cvegeo: cvegeo.clone(),
+                cve_ent,
+                cve_mun,
+                codigo_scian: cod.to_string(),
+                periodo,
+                unidades_economicas: ue,
+                personal_ocupado: po,
+                es_confidencial,
+            };
+
+            let llave = (cvegeo, cod.to_string(), periodo);
+            mapa_dedup
+                .entry(llave)
+                .and_modify(|prev| {
+                    if fila.unidades_economicas > prev.unidades_economicas
+                        || fila.personal_ocupado > prev.personal_ocupado
+                    {
+                        *prev = fila.clone();
+                    }
+                })
+                .or_insert(fila);
         }
     }
 
-    if por_cvegeo.is_empty() {
+    if mapa_dedup.is_empty() {
         return Err(
             "El ZIP se descargó, pero no se encontraron filas del sector 31-33 en conjunto_de_datos/*.csv."
                 .into(),
         );
+    }
+
+    let mut por_cvegeo: HashMap<String, Vec<FilaDatosAbiertos>> = HashMap::new();
+    for fila in mapa_dedup.into_values() {
+        por_cvegeo
+            .entry(fila.cvegeo.clone())
+            .or_default()
+            .push(fila);
     }
 
     let mut periodos_disponibles: Vec<i32> = periodos_set.into_iter().collect();
@@ -648,33 +673,28 @@ fn parsear_zip_datos_abiertos(bytes_zip: &[u8]) -> Result<PaqueteEstadoSAIC, Str
 async fn obtener_paquete_estado(
     db_path: &PathBuf,
     cve_ent: &str,
-    periodo_preferido: i32,
+    anio_objetivo: i32,
 ) -> Result<PaqueteEstadoSAIC, String> {
     let ent_key = if cve_ent.trim().is_empty() {
         "01".to_string()
     } else {
         cve_ent.trim().to_string()
     };
+    let anio_norm = if anio_objetivo >= 2024 { 2024 } else { 2019 };
 
     let cache = CACHE_PAQUETES_ESTADO.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        if let Ok(guard) = cache.lock() {
-            if let Some(paq) = guard.get(&ent_key) {
-                return Ok(paq.clone());
-            }
+    if let Ok(guard) = cache.lock() {
+        if let Some(paq) = guard.get(&(ent_key.clone(), anio_norm)) {
+            return Ok(paq.clone());
         }
     }
 
-    let bytes = obtener_bytes_zip_entidad(db_path, &ent_key, periodo_preferido).await?;
+    let (bytes, anio_real) = obtener_bytes_zip_entidad(db_path, &ent_key, anio_norm).await?;
     let paquete = parsear_zip_datos_abiertos(&bytes)?;
 
-    let periodos_cat = if paquete.periodos_disponibles.is_empty() {
-        vec![2004, 2009, 2014, 2019, 2024]
-    } else {
-        paquete.periodos_disponibles.clone()
-    };
+    // Guardar en cat_scian únicamente los periodos realmente presentes en el paquete descargado
     let mut items_cat = Vec::new();
-    for &per in &periodos_cat {
+    for &per in &paquete.periodos_disponibles {
         for (cod, desc) in &paquete.catalogo_nombres {
             let (nivel, padre) = deducir_jerarquia_scian(cod);
             items_cat.push(ItemCatalogoScian {
@@ -689,16 +709,15 @@ async fn obtener_paquete_estado(
     }
     let _ = guardar_catalogo_scian_db(db_path, &items_cat);
 
-    {
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(ent_key, paquete.clone());
-        }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((ent_key.clone(), anio_real), paquete.clone());
+        guard.insert((ent_key, anio_norm), paquete.clone());
     }
 
     Ok(paquete)
 }
 
-/// Descarga el catálogo completo del sector 31-33 (2 a 6 dígitos) desde Datos Abiertos del INEGI
+/// Descarga el catálogo oficial del sector 31-33 (2 a 6 dígitos) para el periodo solicitado
 pub async fn descargar_catalogo_scian_api_por_periodo(
     db_path: &PathBuf,
     periodo: i32,
@@ -728,79 +747,70 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
     Ok(items)
 }
 
-fn coincide_con_seleccion(codigo: &str, seleccion: &[String]) -> bool {
-    if seleccion.is_empty() {
-        return true;
-    }
-    for sel in seleccion {
-        if sel == "31-33" {
-            return true;
-        }
-        if codigo == sel || codigo.starts_with(sel) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Descarga automáticamente del paquete oficial de Datos Abiertos SAIC todos los niveles 31-33
-/// (Sector, Subsector, Rama, Subrama y Clase) para el estado o municipio indicado.
+/// Descarga con FILTRADO ESTRICTO: únicamente inserta las claves exactas marcadas en `actividades`
+/// y únicamente para los años exactos marcados en `periodos_filtro`.
 pub async fn descargar_lote_saic_por_destino(
     db_path: &PathBuf,
     destino: &DestinoGeo,
     actividades: &[ItemCatalogoScian],
     periodos_filtro: &[i32],
 ) -> Result<Vec<RegistroSAIC>, String> {
-    let periodo_pref = periodos_filtro.iter().copied().max().unwrap_or(2019);
-    let paquete = obtener_paquete_estado(db_path, &destino.cve_ent, periodo_pref).await?;
-
-    let claves_sel: Vec<String> = actividades
+    let claves_exactas: HashSet<String> = actividades
         .iter()
         .map(|a| a.codigo_scian.trim().to_string())
         .filter(|c| es_codigo_31_33(c))
         .collect();
 
-    let Some(filas_geo) = paquete.por_cvegeo.get(&destino.cvegeo) else {
+    if claves_exactas.is_empty() || periodos_filtro.is_empty() {
         return Ok(Vec::new());
-    };
-
-    let mut salida = Vec::new();
-
-    for f in filas_geo {
-        if !periodos_filtro.is_empty() && !periodos_filtro.contains(&f.periodo) {
-            continue;
-        }
-        if !coincide_con_seleccion(&f.codigo_scian, &claves_sel) {
-            continue;
-        }
-
-        let descripcion = paquete
-            .catalogo_nombres
-            .get(&f.codigo_scian)
-            .cloned()
-            .unwrap_or_else(|| format!("Actividad SCIAN {}", f.codigo_scian));
-
-        let valor_principal = if f.personal_ocupado > 0.0 {
-            f.personal_ocupado
-        } else {
-            f.unidades_economicas
-        };
-
-        salida.push(RegistroSAIC {
-            cvegeo: destino.cvegeo.clone(),
-            cve_ent: f.cve_ent.clone(),
-            cve_mun: f.cve_mun.clone(),
-            nomgeo: destino.nomgeo.clone(),
-            indicador_id: "SAIC_DA_UE_H001A".to_string(),
-            codigo_scian: f.codigo_scian.clone(),
-            descripcion_scian: descripcion,
-            periodo: f.periodo,
-            valor: valor_principal,
-            unidades_economicas: f.unidades_economicas,
-            personal_ocupado: f.personal_ocupado,
-            es_confidencial: f.es_confidencial,
-        });
     }
 
-    Ok(salida)
+    let periodos_set: HashSet<i32> = periodos_filtro.iter().copied().collect();
+    let periodo_pref = periodos_filtro.iter().copied().max().unwrap_or(2019);
+
+    let paquete = obtener_paquete_estado(db_path, &destino.cve_ent, periodo_pref).await?;
+    let mut salida_mapa: HashMap<(String, i32), RegistroSAIC> = HashMap::new();
+
+    if let Some(filas_geo) = paquete.por_cvegeo.get(&destino.cvegeo) {
+        for f in filas_geo {
+            if !periodos_set.contains(&f.periodo) {
+                continue;
+            }
+            if !claves_exactas.contains(&f.codigo_scian) {
+                continue;
+            }
+
+            let descripcion = paquete
+                .catalogo_nombres
+                .get(&f.codigo_scian)
+                .cloned()
+                .unwrap_or_else(|| format!("Actividad SCIAN {}", f.codigo_scian));
+
+            let valor_principal = if f.personal_ocupado > 0.0 {
+                f.personal_ocupado
+            } else {
+                f.unidades_economicas
+            };
+
+            salida_mapa.insert(
+                (f.codigo_scian.clone(), f.periodo),
+                RegistroSAIC {
+                    cvegeo: destino.cvegeo.clone(),
+                    cve_ent: f.cve_ent.clone(),
+                    cve_mun: f.cve_mun.clone(),
+                    nomgeo: destino.nomgeo.clone(),
+                    indicador_id: "SAIC_DA_UE_H001A".to_string(),
+                    codigo_scian: f.codigo_scian.clone(),
+                    descripcion_scian: descripcion,
+                    periodo: f.periodo,
+                    valor: valor_principal,
+                    unidades_economicas: f.unidades_economicas,
+                    personal_ocupado: f.personal_ocupado,
+                    es_confidencial: f.es_confidencial,
+                },
+            );
+        }
+    }
+
+    Ok(salida_mapa.into_values().collect())
 }

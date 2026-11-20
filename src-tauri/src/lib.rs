@@ -111,15 +111,15 @@ async fn sincronizar_catalogo_scian_periodo(
     let tarea = TareaCola {
         id,
         fuente: "SAIC".into(),
-        titulo: format!("Catálogo de Claves SCIAN (Periodo Censal {})", periodo),
-        detalle_geo: "API INEGI → Tabla SQLite cat_scian".into(),
+        titulo: format!("Catálogo SCIAN 31-33 (Periodo Censal {})", periodo),
+        detalle_geo: "Datos Abiertos INEGI → SQLite cat_scian".into(),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 35,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
         mensaje: format!(
-            "Consultando API del INEGI para obtener las claves SCIAN del periodo {}...",
+            "Descargando clasificador oficial 31-33 del periodo {}...",
             periodo
         ),
     };
@@ -136,7 +136,7 @@ async fn sincronizar_catalogo_scian_periodo(
                 t.progreso_descarga = 100;
                 t.total_registros = total;
                 t.mensaje = format!(
-                    "Guardando {} claves SCIAN del periodo {} en tabla cat_scian...",
+                    "Guardando {} claves SCIAN 31-33 del periodo {} en cat_scian...",
                     total, periodo
                 );
             });
@@ -150,7 +150,7 @@ async fn sincronizar_catalogo_scian_periodo(
                 t.registros_procesados = insertados;
                 t.progreso_insercion = 100;
                 t.mensaje = format!(
-                    "Periodo {}: {} claves SCIAN guardadas en SQLite.",
+                    "Periodo {}: {} claves SCIAN 31-33 guardadas en SQLite.",
                     periodo, insertados
                 );
             });
@@ -275,19 +275,23 @@ async fn encolar_descarga_cpv(
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-    let total_pasos = (solicitud.destinos.len() * solicitud.indicadores.len()).max(1);
+    let total_destinos = solicitud.destinos.len().max(1);
 
     let tarea = TareaCola {
         id,
         fuente: "CPV".into(),
-        titulo: format!("CPV Real ({} ind.)", solicitud.indicadores.len()),
+        titulo: format!(
+            "Descarga Masiva CPV ({} ind. × {} años)",
+            solicitud.indicadores.len(),
+            solicitud.periodos_filtro.len()
+        ),
         detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
         fase: "DESCARGANDO".into(),
-        progreso_descarga: 0,
+        progreso_descarga: 2,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Iniciando peticiones INEGI BISE...".into(),
+        mensaje: "Precargando paquete ITER estatal y catálogo de rangos...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -296,29 +300,49 @@ async fn encolar_descarga_cpv(
     emitir_hud(&app, &db_path, &tareas_arc);
 
     tokio::spawn(async move {
-        let mut paso_actual = 0;
-        let mut recolectados = Vec::new();
+        if let Err(err_pre) = cpv::precargar_cpv_para_solicitud(&db_path, &solicitud).await {
+            mod_tarea(&tareas_arc, id, |t| {
+                t.fase = "ERROR".into();
+                t.progreso_insercion = 0;
+                t.registros_procesados = 0;
+                t.mensaje = format!("Error en precarga CPV: {}", err_pre);
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+            return;
+        }
 
-        for dest in &solicitud.destinos {
-            for ind in &solicitud.indicadores {
-                paso_actual += 1;
-                let pct = ((paso_actual as f64 / total_pasos as f64) * 100.0) as u8;
-                mod_tarea(&tareas_arc, id, |t| {
-                    t.progreso_descarga = pct;
-                    t.mensaje = format!("GET {} en {}...", ind.id, dest.nomgeo);
-                });
-                emitir_hud(&app, &db_path, &tareas_arc);
+        let mut recolectados: Vec<RegistroCPV> = Vec::new();
+        let mut completados = 0usize;
 
-                match cpv::descargar_cpv_real_por_destino(
-                    &db_path,
-                    dest,
-                    ind,
-                    &solicitud.periodos_filtro,
-                )
-                .await
-                {
-                    Ok(mut filas) => recolectados.append(&mut filas),
-                    Err(error_grave) => {
+        // Procesar en lotes concurrentes de 4 locaciones para acelerar sin saturar BISE 2.0
+        for chunk in solicitud.destinos.chunks(4) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for dest in chunk {
+                let db_p = db_path.clone();
+                let d_clone = dest.clone();
+                let inds_clone = solicitud.indicadores.clone();
+                let pers_clone = solicitud.periodos_filtro.clone();
+                handles.push(tokio::spawn(async move {
+                    let res = cpv::descargar_lote_cpv_por_destino(
+                        &db_p,
+                        &d_clone,
+                        &inds_clone,
+                        &pers_clone,
+                    )
+                    .await;
+                    (d_clone.nomgeo, res)
+                }));
+            }
+
+            let mut ultimo_nombre = String::new();
+            for handle in handles {
+                match handle.await {
+                    Ok((nom, Ok(mut filas))) => {
+                        ultimo_nombre = nom;
+                        completados += 1;
+                        recolectados.append(&mut filas);
+                    }
+                    Ok((_, Err(error_grave))) => {
                         mod_tarea(&tareas_arc, id, |t| {
                             t.fase = "ERROR".into();
                             t.progreso_insercion = 0;
@@ -331,13 +355,35 @@ async fn encolar_descarga_cpv(
                         emitir_hud(&app, &db_path, &tareas_arc);
                         return;
                     }
+                    Err(join_err) => {
+                        mod_tarea(&tareas_arc, id, |t| {
+                            t.fase = "ERROR".into();
+                            t.mensaje = format!("Error interno en hilo CPV: {}", join_err);
+                        });
+                        emitir_hud(&app, &db_path, &tareas_arc);
+                        return;
+                    }
                 }
             }
+
+            let pct = ((completados as f64 / total_destinos as f64) * 100.0) as u8;
+            mod_tarea(&tareas_arc, id, |t| {
+                t.progreso_descarga = pct;
+                t.mensaje = format!(
+                    "Procesadas {}/{} locaciones (última: {}) • {} registros listos",
+                    completados,
+                    total_destinos,
+                    ultimo_nombre,
+                    recolectados.len()
+                );
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
         }
 
         let total_filas = recolectados.len();
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "INSERTANDO_SQLITE".into();
+            t.progreso_descarga = 100;
             t.total_registros = total_filas;
             t.mensaje = "Ejecutando transacción atómica en SQLite...".into();
         });
@@ -352,7 +398,6 @@ async fn encolar_descarga_cpv(
                     t.mensaje = format!("{} registros CPV confirmados en SQLite.", insertados);
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
-                // Notificar a toda la aplicación que la base de datos tiene nuevos registros CPV
                 let _ = app.emit("data:updated", ());
             }
             Err(e) => {
@@ -383,7 +428,7 @@ async fn encolar_descarga_saic(
         id,
         fuente: "SAIC".into(),
         titulo: format!(
-            "Descarga Masiva SAIC ({} claves agrupadas/*)",
+            "Descarga SAIC 31-33 ({} claves exactas)",
             solicitud.actividades.len()
         ),
         detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
@@ -392,7 +437,7 @@ async fn encolar_descarga_saic(
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Descargando bloque completo de ramas y subramas...".into(),
+        mensaje: "Extrayendo claves seleccionadas desde Datos Abiertos...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -409,7 +454,7 @@ async fn encolar_descarga_saic(
             mod_tarea(&tareas_arc, id, |t| {
                 t.progreso_descarga = pct;
                 t.mensaje = format!(
-                    "Descargando lote de {} actividades SCIAN en {}...",
+                    "Filtrando {} claves SCIAN en {}...",
                     solicitud.actividades.len(),
                     dest.nomgeo
                 );
@@ -465,7 +510,6 @@ async fn encolar_descarga_saic(
                     );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
-                // Notificar inmediatamente a todas las tablas de la interfaz que SQLite se actualizó
                 let _ = app.emit("data:updated", ());
             }
             Err(e) => {
@@ -568,7 +612,7 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
     }
 
     let url = format!(
-        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/5300000018/es/00/true/BISE/2.0/{}?type=json",
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/5300000018/es/0/true/BISE/2.0/{}?type=json",
         token_limpio
     );
 
@@ -580,7 +624,6 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
 
     let resp = client
         .get(&url)
-        .header("Accept", "application/json")
         .send()
         .await
         .map_err(|e| format!("Error de red al conectar con BISE-INEGI: {}", e))?;
@@ -601,15 +644,24 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
         .and_then(|o| o.as_array())
         .and_then(|a| a.first())
     {
-        let per = obs.get("TIME_PERIOD").and_then(|p| p.as_str()).unwrap_or("");
-        let v = obs.get("OBS_VALUE").and_then(|v| v.as_str()).unwrap_or("");
+        let per = obs
+            .get("TIME_PERIOD")
+            .and_then(|p| p.as_str().map(|s| s.to_string()).or_else(|| p.as_i64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let v = obs
+            .get("OBS_VALUE")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())))
+            .unwrap_or_default();
         return Ok(format!(
             "Conexión exitosa con BISE 2.0 • Indicador 5300000018 (Periodo {}: Valor {})",
             per, v
         ));
     }
 
-    Err(format!("El token no devolvió la serie esperada. Respuesta: {}", txt))
+    Err(format!(
+        "El token no devolvió la serie esperada. Respuesta: {}",
+        txt
+    ))
 }
 
 #[tauri::command]
@@ -647,7 +699,6 @@ fn limpiar_bd_total(
     let borrados = db::limpiar_base_datos_total_db(&state.db_path, incluir_catalogos)
         .map_err(|e| e.to_string())?;
 
-    // Limpiar tareas viejas del HUD para que no queden estados anteriores
     if let Ok(mut g) = state.tareas.lock() {
         g.clear();
     }
@@ -665,7 +716,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let app_dir = app.path().app_data_dir().expect("Error obteniendo app_data_dir");
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .expect("Error obteniendo app_data_dir");
             let db_path = app_dir.join("sena_censal_real.db");
             db::init_db(&db_path).expect("Error inicializando SQLite");
 

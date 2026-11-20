@@ -27,7 +27,7 @@ export default function SaicModule({
   onAbrirHud,
 }: Props) {
   const [periodosSeleccionados, setPeriodosSeleccionados] = useState<number[]>([
-    2019, 2024,
+    2019,
   ]);
   const [catalogo, setCatalogo] = useState<ItemCatalogoScian[]>([]);
   const [seleccionados, setSeleccionados] = useState<string[]>(["31-33"]);
@@ -37,23 +37,31 @@ export default function SaicModule({
   const [enviando, setEnviando] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  useEffect(() => {
-    cargarCatalogoLocal();
-  }, []);
+  const periodoCatalogo = useMemo(
+    () =>
+      periodosSeleccionados.length > 0
+        ? Math.max(...periodosSeleccionados)
+        : 2019,
+    [periodosSeleccionados]
+  );
 
-  async function cargarCatalogoLocal() {
+  useEffect(() => {
+    cargarCatalogoLocal(periodoCatalogo);
+  }, [periodoCatalogo]);
+
+  async function cargarCatalogoLocal(anio: number) {
     try {
-      const items = await invoke<ItemCatalogoScian[]>(
+      let items = await invoke<ItemCatalogoScian[]>(
         "obtener_catalogo_scian_local",
-        { periodo: 2019 }
+        { periodo: anio }
       );
       let filtrados = items.filter((it) => perteneceA3133(it.codigo_scian));
-      if (filtrados.length === 0) {
-        const items24 = await invoke<ItemCatalogoScian[]>(
+      if (filtrados.length === 0 && anio !== 2019) {
+        items = await invoke<ItemCatalogoScian[]>(
           "obtener_catalogo_scian_local",
-          { periodo: 2024 }
+          { periodo: 2019 }
         );
-        filtrados = items24.filter((it) => perteneceA3133(it.codigo_scian));
+        filtrados = items.filter((it) => perteneceA3133(it.codigo_scian));
       }
       setCatalogo(filtrados);
     } catch (e) {
@@ -65,10 +73,9 @@ export default function SaicModule({
     setErrorMsg("");
     setSincronizando(true);
     try {
-      const periodoBase = periodosSeleccionados[0] ?? 2024;
       const items = await invoke<ItemCatalogoScian[]>(
         "sincronizar_catalogo_scian_periodo",
-        { periodo: periodoBase }
+        { periodo: periodoCatalogo }
       );
       setCatalogo(items.filter((it) => perteneceA3133(it.codigo_scian)));
       onAbrirHud();
@@ -105,25 +112,31 @@ export default function SaicModule({
     });
   }, [catalogo, nivelFiltro, busqueda]);
 
-  const actividadesPayload: ItemCatalogoScian[] = useMemo(() => {
-    const basePeriodo = periodosSeleccionados[0] ?? 2024;
-    if (seleccionados.length === 0) {
-      return [
-        {
-          periodo: basePeriodo,
-          codigo_scian: "31-33",
-          codigo_padre: "",
-          descripcion_scian: "Industrias manufactureras",
-          nivel: 2,
-          indicador_id: "SAIC_DA_UE_H001A",
-        },
-      ];
+  function marcarSoloVisibles() {
+    setSeleccionados(listaVisible.map((it) => it.codigo_scian));
+  }
+
+  function expandirHijosSeleccionados() {
+    if (seleccionados.length === 0) return;
+    const expandido = new Set<string>(seleccionados);
+    for (const it of catalogo) {
+      const cod = it.codigo_scian;
+      for (const base of seleccionados) {
+        if (base === "31-33" || cod === base || cod.startsWith(base)) {
+          expandido.add(cod);
+          break;
+        }
+      }
     }
+    setSeleccionados(Array.from(expandido).sort());
+  }
+
+  const actividadesPayload: ItemCatalogoScian[] = useMemo(() => {
     return seleccionados.map((cod) => {
       const encontrado = catalogo.find((c) => c.codigo_scian === cod);
       return (
         encontrado || {
-          periodo: basePeriodo,
+          periodo: periodoCatalogo,
           codigo_scian: cod,
           codigo_padre: cod === "31-33" ? "" : "31-33",
           descripcion_scian:
@@ -133,7 +146,7 @@ export default function SaicModule({
         }
       );
     });
-  }, [seleccionados, catalogo, periodosSeleccionados]);
+  }, [seleccionados, catalogo, periodoCatalogo]);
 
   async function handleDescargarSaic() {
     setErrorMsg("");
@@ -143,6 +156,10 @@ export default function SaicModule({
     }
     if (periodosSeleccionados.length === 0) {
       setErrorMsg("Selecciona al menos un periodo censal.");
+      return;
+    }
+    if (actividadesPayload.length === 0) {
+      setErrorMsg("Marca al menos una clave SCIAN de la lista antes de descargar.");
       return;
     }
 
@@ -181,12 +198,19 @@ export default function SaicModule({
             <span className="text-emerald-400 font-mono">31-33</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Descarga automática estatal y municipal (2 a 6 dígitos) con Unidades
-            Económicas y Personal Ocupado para{" "}
+            Descarga con filtrado exacto:{" "}
+            <strong className="text-emerald-400 font-mono">
+              {seleccionados.length}
+            </strong>{" "}
+            clave(s) ×{" "}
             <strong className="text-emerald-400 font-mono">
               {destinos.length}
             </strong>{" "}
-            locaciones.
+            locación(es) ×{" "}
+            <strong className="text-emerald-400 font-mono">
+              {periodosSeleccionados.length}
+            </strong>{" "}
+            periodo(s).
           </p>
         </div>
 
@@ -206,11 +230,17 @@ export default function SaicModule({
 
           <button
             onClick={handleDescargarSaic}
-            disabled={enviando || destinos.length === 0}
+            disabled={
+              enviando || destinos.length === 0 || seleccionados.length === 0
+            }
             className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-2 shadow"
           >
             <DownloadIcon className="w-4 h-4" />
-            <span>{enviando ? "Encolando..." : "Descargar 31-33"}</span>
+            <span>
+              {enviando
+                ? "Encolando..."
+                : `Descargar (${seleccionados.length} claves)`}
+            </span>
           </button>
         </div>
       </div>
@@ -266,17 +296,34 @@ export default function SaicModule({
             })}
           </div>
 
-          <div className="p-3 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs space-y-1.5">
-            <div className="text-slate-400 font-mono text-[11px]">
-              Ramas activas para descarga:
+          <div className="p-3 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400 font-mono text-[11px]">
+                Selección exacta ({seleccionados.length}):
+              </span>
+              {seleccionados.length > 0 && (
+                <button
+                  onClick={() => setSeleccionados([])}
+                  className="text-[10px] font-mono text-rose-400 hover:underline"
+                >
+                  Limpiar
+                </button>
+              )}
             </div>
-            <div className="text-emerald-400 font-mono font-bold break-words">
-              {actividadesPayload.map((a) => a.codigo_scian).join(", ")}
+
+            <div className="text-emerald-400 font-mono font-bold break-words max-h-24 overflow-y-auto">
+              {seleccionados.length === 0
+                ? "Ninguna clave marcada"
+                : seleccionados.slice(0, 20).join(", ") +
+                  (seleccionados.length > 20
+                    ? ` ... (+${seleccionados.length - 20})`
+                    : "")}
             </div>
+
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Al dejar marcado <strong>31-33</strong> se descargan
-              automáticamente todos los subsectores, ramas, subramas y clases
-              (2d–6d) de los municipios elegidos.
+              Solo se guardarán en SQLite las claves marcadas aquí. Si deseas
+              bajar un nivel completo (ej. solo <strong>3d</strong>), filtra ese
+              nivel y pulsa <strong>Marcar visibles</strong>.
             </p>
           </div>
         </div>
@@ -286,7 +333,7 @@ export default function SaicModule({
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
               2. Claves dentro de 31-33 ({listaVisible.length})
             </h3>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {[0, 2, 3, 4, 5, 6].map((n) => (
                 <button
                   key={n}
@@ -303,22 +350,37 @@ export default function SaicModule({
             </div>
           </div>
 
-          <input
-            type="text"
-            value={busqueda}
-            onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Filtrar clave 311, 3116, 325, 336..."
-            className="w-full bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={busqueda}
+              onChange={(e) => setBusqueda(e.target.value)}
+              placeholder="Filtrar clave 311, 3116, 325, 336..."
+              className="flex-1 min-w-[200px] bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+            />
+            <button
+              onClick={marcarSoloVisibles}
+              disabled={listaVisible.length === 0}
+              className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-[11px] font-mono text-emerald-300"
+            >
+              Marcar visibles ({listaVisible.length})
+            </button>
+            <button
+              onClick={expandirHijosSeleccionados}
+              disabled={seleccionados.length === 0 || catalogo.length === 0}
+              className="px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-[11px] font-mono text-cyan-300"
+              title="Agrega las subramas y clases hijas de las claves marcadas"
+            >
+              + Subniveles
+            </button>
+          </div>
 
           <div className="max-h-64 overflow-y-auto space-y-1.5 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
             {listaVisible.length === 0 ? (
-              <div className="p-4 text-center text-xs text-slate-400 space-y-1">
-                <div>
-                  Presiona <strong>Descargar 31-33</strong> directamente (o{" "}
-                  <strong>Sincronizar Catálogo 31-33</strong>) para cargar todas
-                  las subclaves oficiales del INEGI.
-                </div>
+              <div className="p-4 text-center text-xs text-slate-400">
+                Pulsa <strong>Sincronizar Catálogo 31-33</strong> para listar
+                todas las subclaves oficiales y elegir exactamente cuáles
+                descargar.
               </div>
             ) : (
               listaVisible.map((it) => {
