@@ -2,6 +2,7 @@ pub mod analisis;
 pub mod config;
 pub mod cpv;
 pub mod db;
+pub mod export_excel;
 pub mod geo;
 pub mod saic;
 
@@ -11,9 +12,11 @@ use db::{
     EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
     RegistroCPV, RegistroSAIC, ResultadoConsultaAnalitica, ResumenBD,
 };
+use export_excel::{RespuestaExportacionExcel, SolicitudExportarAnalisisExcel};
 use saic::SolicitudDescargaSAIC;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -566,6 +569,74 @@ fn ejecutar_analisis_cagr(
 }
 
 #[tauri::command]
+fn exportar_analisis_excel(
+    solicitud: SolicitudExportarAnalisisExcel,
+    app: AppHandle,
+) -> Result<RespuestaExportacionExcel, String> {
+    let base_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().desktop_dir())
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| format!("No se pudo ubicar la carpeta de descargas: {}", e))?;
+
+    let carpeta_salida = base_dir.join("SENA-Censal");
+    export_excel::generar_excel_analisis(&carpeta_salida, &solicitud)
+}
+
+#[tauri::command]
+fn abrir_ruta_sistema(ruta: String, solo_carpeta: bool) -> Result<(), String> {
+    let path = PathBuf::from(&ruta);
+    if !path.exists() {
+        return Err(format!("El archivo no existe: {}", ruta));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if solo_carpeta {
+            Command::new("explorer")
+                .args(["/select,", &ruta])
+                .spawn()
+                .map_err(|e| format!("No se pudo abrir el explorador: {}", e))?;
+        } else {
+            Command::new("cmd")
+                .args(["/C", "start", "", &ruta])
+                .spawn()
+                .map_err(|e| format!("No se pudo abrir el archivo: {}", e))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if solo_carpeta {
+            cmd.arg("-R");
+        }
+        cmd.arg(&ruta)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir la ruta: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let objetivo = if solo_carpeta {
+            path.parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or(ruta)
+        } else {
+            ruta
+        };
+        Command::new("xdg-open")
+            .arg(&objetivo)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir la ruta: {}", e))?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
 fn ejecutar_consulta_analitica(
     parametros: ParametrosConsultaAnalitica,
     state: State<'_, AppState>,
@@ -785,6 +856,8 @@ pub fn run() {
             encolar_descarga_saic,
             obtener_opciones_analisis,
             ejecutar_analisis_cagr,
+            exportar_analisis_excel,
+            abrir_ruta_sistema,
             ejecutar_consulta_analitica,
             consultar_cpv_dinamico,
             consultar_saic_dinamico,

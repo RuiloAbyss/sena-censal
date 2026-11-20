@@ -99,6 +99,13 @@ interface ResultadoAnalisisCAGR {
   filas_clusters: FilaEspecializacionCluster[];
 }
 
+interface RespuestaExportacionExcel {
+  ruta_archivo: string;
+  nombre_archivo: string;
+  hojas_creadas: string[];
+  filas_exportadas: number;
+}
+
 const BASES_DEMOGRAFICAS = [
   { id: "EDAD_LABORAL", label: "PTE (15 a 64 años)" },
   { id: "1002000001", label: "Población total" },
@@ -137,8 +144,11 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
   const [busquedaIndustria, setBusquedaIndustria] = useState<string>("");
   const [industriasSel, setIndustriasSel] = useState<string[]>([]);
 
-  // Resultados
+  // Resultados y exportación
   const [calculando, setCalculando] = useState(false);
+  const [exportando, setExportando] = useState<string | null>(null);
+  const [ultimaExportacion, setUltimaExportacion] =
+    useState<RespuestaExportacionExcel | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [resultado, setResultado] = useState<ResultadoAnalisisCAGR | null>(null);
   const [vistaTabla, setVistaTabla] = useState<"CLUSTERS" | "CAGR">("CLUSTERS");
@@ -243,6 +253,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
   async function handleEjecutarAnalisis() {
     setErrorMsg("");
+    setUltimaExportacion(null);
     if (regionesSel.length === 0) {
       setErrorMsg("Marca al menos un estado o municipio participante.");
       return;
@@ -271,6 +282,40 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
       setErrorMsg(String(e));
     } finally {
       setCalculando(false);
+    }
+  }
+
+  async function handleExportarExcel(
+    tipo: "COMPLETO" | "CLUSTERS" | "CAGR"
+  ) {
+    if (!resultado) return;
+    setErrorMsg("");
+    setExportando(tipo);
+    try {
+      const resp = await invoke<RespuestaExportacionExcel>(
+        "exportar_analisis_excel",
+        {
+          solicitud: {
+            tipo_exportacion: tipo,
+            solo_clusters_positivos: soloClustersPositivos,
+            descartar_incompletos: descartarIncompletos,
+            resultado,
+          },
+        }
+      );
+      setUltimaExportacion(resp);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setExportando(null);
+    }
+  }
+
+  async function handleAbrirRuta(ruta: string, soloCarpeta: boolean) {
+    try {
+      await invoke("abrir_ruta_sistema", { ruta, soloCarpeta });
+    } catch (e) {
+      setErrorMsg(String(e));
     }
   }
 
@@ -353,7 +398,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
               <strong className="text-emerald-400 font-mono">Ks (CULS)</strong>,{" "}
               <strong className="text-cyan-400 font-mono">Ki (CULI)</strong> y{" "}
               <strong className="text-amber-300 font-mono">Kc (CC)</strong> con
-              validación positiva de clústeres.
+              exportación estilizada a Excel.
             </p>
           </div>
 
@@ -394,7 +439,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
         {/* FILA 1: PARÁMETROS DEL MODELO */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Periodo Económico */}
           <div className="lg:col-span-4 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               1. Periodo Económico (SAIC)
@@ -439,7 +483,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </label>
           </div>
 
-          {/* Base PTE y Ámbito de PTE */}
           <div className="lg:col-span-5 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               2. Base Demográfica (PTE) y Referencia
@@ -482,7 +525,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </div>
           </div>
 
-          {/* Industria Padre (Ti / Ei) */}
           <div className="lg:col-span-3 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               3. Industria Padre (Ti / Ei)
@@ -537,7 +579,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
         {/* FILA 2: SELECTORES DE REGIONES E INDUSTRIAS */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Regiones participantes */}
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
@@ -664,7 +705,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </div>
           </div>
 
-          {/* Industrias SCIAN participantes */}
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
@@ -810,6 +850,101 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </div>
           </div>
 
+          {/* BARRA DE EXPORTACIÓN ESTILIZADA A EXCEL (.XLSX) */}
+          <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-emerald-500/30 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold text-white">
+                Exportar Reportes Estilizados (Excel .xlsx)
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Encabezados agrupados por color según tipo y conclusiones
+                resaltadas. Guardado en{" "}
+                <span className="font-mono text-emerald-300">
+                  Descargas\SENA-Censal
+                </span>
+                .
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleExportarExcel("COMPLETO")}
+                disabled={exportando !== null}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" />
+                <span>
+                  {exportando === "COMPLETO"
+                    ? "Generando..."
+                    : "Reporte Completo (.xlsx)"}
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleExportarExcel("CLUSTERS")}
+                disabled={exportando !== null}
+                className="px-3 py-2 rounded-lg bg-indigo-600/25 border border-indigo-500/50 hover:bg-indigo-600/40 disabled:opacity-40 text-indigo-200 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" />
+                <span>
+                  {exportando === "CLUSTERS"
+                    ? "Generando..."
+                    : "Solo Análisis (.xlsx)"}
+                </span>
+              </button>
+
+              <button
+                onClick={() => handleExportarExcel("CAGR")}
+                disabled={exportando !== null}
+                className="px-3 py-2 rounded-lg bg-cyan-600/25 border border-cyan-500/50 hover:bg-cyan-600/40 disabled:opacity-40 text-cyan-200 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" />
+                <span>
+                  {exportando === "CAGR"
+                    ? "Generando..."
+                    : "Solo Extrapolación (.xlsx)"}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {ultimaExportacion && (
+            <div className="p-3.5 rounded-lg bg-emerald-950/35 border border-emerald-500/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                  <CheckCircleIcon className="w-4 h-4 shrink-0" />
+                  <span>
+                    Exportado: {ultimaExportacion.nombre_archivo} (
+                    {ultimaExportacion.filas_exportadas} filas • Hojas:{" "}
+                    {ultimaExportacion.hojas_creadas.join(", ")})
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-300 truncate">
+                  {ultimaExportacion.ruta_archivo}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() =>
+                    handleAbrirRuta(ultimaExportacion.ruta_archivo, false)
+                  }
+                  className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+                >
+                  Abrir en Excel
+                </button>
+                <button
+                  onClick={() =>
+                    handleAbrirRuta(ultimaExportacion.ruta_archivo, true)
+                  }
+                  className="px-3 py-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-200 text-xs font-medium"
+                >
+                  Ver en carpeta
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Fórmulas del modelo */}
           <div className="px-3.5 py-2.5 rounded-lg bg-[#0B0F17] border border-slate-800/80 text-[11px] font-mono text-slate-300 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-3">
@@ -894,7 +1029,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
               <button
                 onClick={exportarCsv}
-                className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 text-xs text-emerald-300 flex items-center gap-1.5"
+                className="px-3 py-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs text-slate-300 flex items-center gap-1.5"
               >
                 <DownloadIcon className="w-3.5 h-3.5" />
                 <span>CSV</span>
@@ -902,7 +1037,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </div>
           </div>
 
-          {/* TABLA 1: ESPECIALIZACIÓN Y CLÚSTERES (FORMATO TABLA 1 & TABLA 2) */}
+          {/* TABLA 1: ESPECIALIZACIÓN Y CLÚSTERES */}
           {vistaTabla === "CLUSTERS" ? (
             <div className="overflow-x-auto max-h-[500px]">
               <table className="w-full text-left border-collapse text-xs">
