@@ -404,63 +404,87 @@ pub fn leer_municipios_por_entidad_db(
     Ok(lista)
 }
 
-pub fn insertar_lote_cpv(db_path: &PathBuf, lote: &[RegistroCPV]) -> Result<usize> {
-    let mut conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    let tx = conn.transaction()?;
-    {
-        let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO cpv_demografia (
-                cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor, fecha_descarga
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
-        )?;
-        for r in lote {
-            stmt.execute(params![
-                r.cvegeo,
-                r.cve_ent,
-                r.cve_mun,
-                r.nomgeo,
-                r.indicador_id,
-                r.indicador_nombre,
-                r.periodo,
-                r.valor
-            ])?;
-        }
-    }
-    tx.commit()?;
-    Ok(lote.len())
-}
-
 pub fn insertar_lote_saic(db_path: &PathBuf, lote: &[RegistroSAIC]) -> Result<usize> {
+    if lote.is_empty() {
+        return Ok(0);
+    }
     let mut conn = Connection::open(db_path)?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
     let tx = conn.transaction()?;
+    let mut insertados = 0;
     {
         let mut stmt = tx.prepare(
-            "INSERT OR REPLACE INTO saic_economia (
+            "INSERT INTO saic_economia (
                 cvegeo, cve_ent, cve_mun, nomgeo, indicador_id,
                 codigo_scian, descripcion_scian, periodo, valor, es_confidencial, fecha_descarga
              )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CURRENT_TIMESTAMP)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CURRENT_TIMESTAMP)
+             ON CONFLICT(cvegeo, codigo_scian, periodo) DO UPDATE SET
+                nomgeo = excluded.nomgeo,
+                indicador_id = excluded.indicador_id,
+                descripcion_scian = excluded.descripcion_scian,
+                valor = excluded.valor,
+                es_confidencial = excluded.es_confidencial,
+                fecha_descarga = CURRENT_TIMESTAMP",
         )?;
         for r in lote {
             stmt.execute(params![
-                r.cvegeo,
-                r.cve_ent,
-                r.cve_mun,
-                r.nomgeo,
-                r.indicador_id,
-                r.codigo_scian,
-                r.descripcion_scian,
+                r.cvegeo.trim(),
+                r.cve_ent.trim(),
+                r.cve_mun.trim(),
+                r.nomgeo.trim(),
+                r.indicador_id.trim(),
+                r.codigo_scian.trim(),
+                r.descripcion_scian.trim(),
                 r.periodo,
                 r.valor,
                 if r.es_confidencial { 1 } else { 0 }
             ])?;
+            insertados += 1;
         }
     }
     tx.commit()?;
-    Ok(lote.len())
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(insertados)
+}
+
+pub fn insertar_lote_cpv(db_path: &PathBuf, lote: &[RegistroCPV]) -> Result<usize> {
+    if lote.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+    let tx = conn.transaction()?;
+    let mut insertados = 0;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO cpv_demografia (
+                cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor, fecha_descarga
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)
+             ON CONFLICT(cvegeo, indicador_id, periodo) DO UPDATE SET
+                nomgeo = excluded.nomgeo,
+                indicador_nombre = excluded.indicador_nombre,
+                valor = excluded.valor,
+                fecha_descarga = CURRENT_TIMESTAMP",
+        )?;
+        for r in lote {
+            stmt.execute(params![
+                r.cvegeo.trim(),
+                r.cve_ent.trim(),
+                r.cve_mun.trim(),
+                r.nomgeo.trim(),
+                r.indicador_id.trim(),
+                r.indicador_nombre.trim(),
+                r.periodo,
+                r.valor
+            ])?;
+            insertados += 1;
+        }
+    }
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(insertados)
 }
 
 pub fn obtener_resumen_bd(db_path: &PathBuf) -> Result<ResumenBD> {
@@ -764,4 +788,187 @@ pub fn ejecutar_consulta_analitica_db(
         total_confidenciales,
         filas,
     })
+}
+
+// === LIMPIEZA DE BASE DE DATOS (POR ESTADO, POR MUNICIPIO O TOTAL) ===
+
+pub fn limpiar_datos_por_estado_db(db_path: &PathBuf, cve_ent: &str) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let tx = conn.transaction()?;
+    let borrados_cpv = tx.execute(
+        "DELETE FROM cpv_demografia WHERE cve_ent = ?1 OR cvegeo = ?1",
+        params![cve_ent],
+    )?;
+    let borrados_saic = tx.execute(
+        "DELETE FROM saic_economia WHERE cve_ent = ?1 OR cvegeo = ?1",
+        params![cve_ent],
+    )?;
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(borrados_cpv + borrados_saic)
+}
+
+pub fn limpiar_datos_por_municipio_db(db_path: &PathBuf, cvegeo: &str) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let tx = conn.transaction()?;
+    let borrados_cpv = tx.execute(
+        "DELETE FROM cpv_demografia WHERE cvegeo = ?1",
+        params![cvegeo],
+    )?;
+    let borrados_saic = tx.execute(
+        "DELETE FROM saic_economia WHERE cvegeo = ?1",
+        params![cvegeo],
+    )?;
+    tx.commit()?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(borrados_cpv + borrados_saic)
+}
+
+pub fn limpiar_base_datos_total_db(
+    db_path: &PathBuf,
+    incluir_catalogos_geo_y_scian: bool,
+) -> Result<usize> {
+    let mut conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+
+    let tx = conn.transaction()?;
+    let mut total = 0;
+    total += tx.execute("DELETE FROM cpv_demografia", [])?;
+    total += tx.execute("DELETE FROM saic_economia", [])?;
+
+    if incluir_catalogos_geo_y_scian {
+        total += tx.execute("DELETE FROM cat_scian", [])?;
+        total += tx.execute("DELETE FROM cat_municipios", [])?;
+        total += tx.execute("DELETE FROM cat_entidades", [])?;
+    }
+
+    tx.commit()?;
+
+    // En modo WAL, wal_checkpoint(TRUNCATE) libera el espacio y sincroniza el disco sin bloquear la UI
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(total)
+}
+
+pub fn consultar_saic_dinamico_db(
+    db_path: &PathBuf,
+    cve_ent: &str,
+    cvegeos_filtro: &[String],
+    periodo: i32,
+    codigos_scian_filtro: &[String],
+    nivel_scian: usize,
+) -> Result<Vec<RegistroSAIC>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, codigo_scian, descripcion_scian, periodo, valor, es_confidencial
+         FROM saic_economia
+         WHERE (?1 = '' OR cve_ent = ?1 OR cvegeo = ?1)
+           AND (?2 = 0 OR periodo = ?2)
+         ORDER BY cvegeo ASC, codigo_scian ASC",
+    )?;
+
+    let ent_param = if cve_ent == "00" { "00" } else { cve_ent };
+    let rows = stmt.query_map(params![ent_param, periodo], |r| {
+        Ok(RegistroSAIC {
+            cvegeo: r.get(0)?,
+            cve_ent: r.get(1)?,
+            cve_mun: r.get(2)?,
+            nomgeo: r.get(3)?,
+            indicador_id: r.get(4)?,
+            codigo_scian: r.get(5)?,
+            descripcion_scian: r.get(6)?,
+            periodo: r.get(7)?,
+            valor: r.get(8)?,
+            es_confidencial: r.get::<_, i32>(9)? == 1,
+        })
+    })?;
+
+    let set_geo: std::collections::HashSet<&str> =
+        cvegeos_filtro.iter().map(|s| s.as_str()).collect();
+    let set_scian: std::collections::HashSet<&str> =
+        codigos_scian_filtro.iter().map(|s| s.as_str()).collect();
+
+    let mut lista = Vec::new();
+    for r in rows.flatten() {
+        if !set_geo.is_empty() && !set_geo.contains(r.cvegeo.as_str()) {
+            continue;
+        }
+        if !set_scian.is_empty() && !set_scian.contains(r.codigo_scian.as_str()) {
+            continue;
+        }
+        if nivel_scian > 0 {
+            let len_cod = if r.codigo_scian == "31-33"
+                || r.codigo_scian == "48-49"
+                || r.codigo_scian.starts_with("CE-")
+            {
+                2
+            } else {
+                r.codigo_scian.len()
+            };
+            if len_cod != nivel_scian {
+                continue;
+            }
+        }
+        lista.push(r);
+    }
+    Ok(lista)
+}
+
+/// Consulta simple de Censos Económicos (SAIC) por separado, con filtro de locación, periodo y nivel SCIAN
+pub fn consultar_cpv_dinamico_db(
+    db_path: &PathBuf,
+    cve_ent: &str,
+    cvegeos_filtro: &[String],
+    periodos_filtro: &[i32],
+    indicadores_filtro: &[String],
+) -> Result<Vec<RegistroCPV>> {
+    let conn = Connection::open(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT cvegeo, cve_ent, cve_mun, nomgeo, indicador_id, indicador_nombre, periodo, valor
+         FROM cpv_demografia
+         WHERE (?1 = '' OR cve_ent = ?1 OR cvegeo = ?1)
+         ORDER BY cvegeo ASC, periodo DESC, indicador_id ASC",
+    )?;
+
+    let ent_param = if cve_ent == "00" { "00" } else { cve_ent };
+    let rows = stmt.query_map(params![ent_param], |r| {
+        Ok(RegistroCPV {
+            cvegeo: r.get(0)?,
+            cve_ent: r.get(1)?,
+            cve_mun: r.get(2)?,
+            nomgeo: r.get(3)?,
+            indicador_id: r.get(4)?,
+            indicador_nombre: r.get(5)?,
+            periodo: r.get(6)?,
+            valor: r.get(7)?,
+        })
+    })?;
+
+    let set_geo: std::collections::HashSet<&str> =
+        cvegeos_filtro.iter().map(|s| s.as_str()).collect();
+    let set_per: std::collections::HashSet<i32> = periodos_filtro.iter().copied().collect();
+    let set_ind: std::collections::HashSet<&str> =
+        indicadores_filtro.iter().map(|s| s.as_str()).collect();
+
+    let mut lista = Vec::new();
+    for r in rows.flatten() {
+        if !set_geo.is_empty() && !set_geo.contains(r.cvegeo.as_str()) {
+            continue;
+        }
+        if !set_per.is_empty() && !set_per.contains(&r.periodo) {
+            continue;
+        }
+        if !set_ind.is_empty() && !set_ind.contains(r.indicador_id.as_str()) {
+            let coincide_directo = set_ind.contains(r.indicador_id.as_str());
+            let coincide_rangos = set_ind.contains("RANGOS_EDAD_4")
+                && r.indicador_id.starts_with("RANGOS_EDAD_4:");
+            if !coincide_directo && !coincide_rangos {
+                continue;
+            }
+        }
+        lista.push(r);
+    }
+    Ok(lista)
 }
