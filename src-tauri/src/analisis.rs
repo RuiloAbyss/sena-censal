@@ -16,6 +16,18 @@ const IDS_EDAD_LABORAL: &[&str] = &[
     "1002000094", // 60 - 64
 ];
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_modo_padre() -> String {
+    "AUTO".to_string()
+}
+
+fn default_modo_pte() -> String {
+    "PROPIO".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntidadOpcionAnalisis {
     pub cve_ent: String,
@@ -55,8 +67,17 @@ pub struct SolicitudAnalisisCAGR {
     pub cvegeos: Vec<String>,
     pub codigos_scian: Vec<String>,
     pub periodo_economico: i32,
-    /// "1002000001" (Total), "1002000002" (Hombres), "1002000003" (Mujeres) o "EDAD_LABORAL"
+    /// "EDAD_LABORAL" (PTE 15-64), "1002000001" (Total), "1002000002" (Hombres), "1002000003" (Mujeres)
     pub indicador_cpv: String,
+    /// Si es true, sincroniza CAGR al año fiscal del censo económico (ej. CE 2024 -> 2023, CE 2004 -> 2003)
+    #[serde(default = "default_true")]
+    pub usar_anio_fiscal: bool,
+    /// "AUTO" (padre inmediato SCIAN, ej. 33993 -> 3399) o "SECTOR_31_33"
+    #[serde(default = "default_modo_padre")]
+    pub modo_padre_scian: String,
+    /// "PROPIO" (PTE de cada región), "ESTATAL" (PTE del estado padre), "NACIONAL" (PTE 00) o "SUMA_SELECCION"
+    #[serde(default = "default_modo_pte")]
+    pub modo_pte: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,34 +98,52 @@ pub struct FilaPoblacionCAGR {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FilaMatrizAnalisis {
+pub struct FilaEspecializacionCluster {
     pub cvegeo: String,
     pub cve_ent: String,
     pub nomgeo: String,
+    pub es_estatal: bool,
     pub codigo_scian: String,
     pub descripcion_scian: String,
+    pub codigo_padre: String,
+    pub descripcion_padre: String,
     pub periodo_economico: i32,
-    pub poblacion_estimada: f64,
-    pub cagr_anual_pct: f64,
-    pub unidades_economicas: f64,
-    pub personal_ocupado: f64,
-    pub po_por_mil_hab: f64,
+    pub anio_demografico: i32,
+    pub ts: f64,
+    pub ti: f64,
+    pub es: f64,
+    pub ei: f64,
+    pub pte: f64,
+    pub ks: f64,
+    pub ki: f64,
+    pub kc: f64,
+    pub cumple_kc: bool,
+    pub cumple_cul: bool,
+    pub es_cluster: bool,
     pub es_confidencial: bool,
-    pub tiene_dato_saic: bool,
+    pub datos_completos: bool,
+    pub observacion: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResultadoAnalisisCAGR {
     pub periodo_economico: i32,
+    pub anio_demografico: i32,
     pub indicador_cpv_label: String,
+    pub modo_padre_label: String,
+    pub modo_pte_label: String,
     pub regiones_participantes: usize,
     pub regiones_sincronizadas: usize,
     pub regiones_con_advertencia: usize,
     pub poblacion_total_estimada: f64,
+    pub total_evaluados: usize,
+    pub total_validos: usize,
+    pub total_clusters_detectados: usize,
+    pub total_descartados_incompletos: usize,
     pub total_unidades_economicas: f64,
     pub total_personal_ocupado: f64,
     pub filas_cagr: Vec<FilaPoblacionCAGR>,
-    pub filas_matriz: Vec<FilaMatrizAnalisis>,
+    pub filas_clusters: Vec<FilaEspecializacionCluster>,
 }
 
 fn nivel_codigo_scian(cod: &str) -> u8 {
@@ -114,6 +153,20 @@ fn nivel_codigo_scian(cod: &str) -> u8 {
     } else {
         c.len().min(6) as u8
     }
+}
+
+fn deducir_codigo_padre(codigo: &str, modo_padre: &str) -> String {
+    let c = codigo.trim();
+    if modo_padre == "SECTOR_31_33" {
+        return "31-33".to_string();
+    }
+    if c == "31-33" || c.len() <= 2 {
+        return "31-33".to_string();
+    }
+    if c.len() == 3 {
+        return "31-33".to_string();
+    }
+    c[0..c.len() - 1].to_string()
 }
 
 fn extraer_sufijo_rango(indicador_id: &str) -> Option<&str> {
@@ -132,23 +185,38 @@ fn extraer_sufijo_rango(indicador_id: &str) -> Option<&str> {
 
 fn etiqueta_indicador_cpv(indicador_cpv: &str) -> String {
     match indicador_cpv.trim() {
+        "EDAD_LABORAL" => "PTE — Población en edad de trabajar (15 a 64 años)".to_string(),
         "1002000001" => "Población total".to_string(),
         "1002000002" => "Población total hombres".to_string(),
         "1002000003" => "Población total mujeres".to_string(),
-        "EDAD_LABORAL" => "Población en edad laboral (15 a 64 años)".to_string(),
         otro => otro.to_string(),
     }
 }
 
-/// Obtiene los estados, municipios, periodos SAIC e industrias 31-33 disponibles en SQLite
-/// para poblar los filtros de la sección de Análisis.
+fn etiqueta_modo_padre(modo: &str) -> String {
+    if modo == "SECTOR_31_33" {
+        "Sector 31-33 (Manufactura total)".to_string()
+    } else {
+        "Industria padre SCIAN inmediata (ej. 33993 → 3399)".to_string()
+    }
+}
+
+fn etiqueta_modo_pte(modo: &str) -> String {
+    match modo {
+        "NACIONAL" => "PTE Nacional (00) — referencia macro".to_string(),
+        "ESTATAL" => "PTE Estatal — referencia de entidad federativa".to_string(),
+        "SUMA_SELECCION" => "PTE Suma de regiones participantes".to_string(),
+        _ => "PTE propia de cada región".to_string(),
+    }
+}
+
 pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisis, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
 
-    // 1. Nombres de entidades desde cat_entidades
     let mut nombres_ent: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare("SELECT cve_ent, nomgeo FROM cat_entidades") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         {
             for (k, v) in rows.flatten() {
                 nombres_ent.insert(k.trim().to_string(), v.trim().to_string());
@@ -159,8 +227,6 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
         .entry("00".to_string())
         .or_insert_with(|| "Estados Unidos Mexicanos (Nacional)".to_string());
 
-    // 2. Acumular regiones presentes en CPV y/o SAIC
-    // cvegeo -> (cve_ent, cve_mun, nomgeo, periodos_cpv, periodos_saic)
     let mut mapa_regiones: BTreeMap<
         String,
         (String, String, String, BTreeSet<i32>, BTreeSet<i32>),
@@ -260,7 +326,6 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
         });
     }
 
-    // 3. Industrias 31-33 disponibles por periodo en saic_economia
     let mut industrias_dedup: BTreeMap<(i32, String), String> = BTreeMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT periodo, codigo_scian, MAX(descripcion_scian)
@@ -303,8 +368,6 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
     })
 }
 
-/// Obtiene la serie histórica de población {(anio -> valor)} para un `cvegeo`
-/// según el indicador demográfico elegido.
 fn obtener_serie_poblacion(
     conn: &Connection,
     cvegeo: &str,
@@ -321,7 +384,6 @@ fn obtener_serie_poblacion(
 
     if indicador_cpv == "EDAD_LABORAL" {
         let set_lab: HashSet<&str> = IDS_EDAD_LABORAL.iter().copied().collect();
-        // periodo -> (id_10_digitos -> valor) para evitar duplicados entre RANGOS_EDAD y RANGOS_EDAD_4
         let mut por_periodo: BTreeMap<i32, HashMap<String, f64>> = BTreeMap::new();
 
         if let Ok(mut stmt) = conn.prepare(
@@ -391,7 +453,6 @@ fn obtener_serie_poblacion(
         }
     }
 
-    // Respaldar nombre desde saic_economia o catálogos si no había registros CPV
     if nomgeo.is_empty() {
         if let Ok((ent, mun, nom)) = conn.query_row(
             "SELECT cve_ent, cve_mun, nomgeo FROM saic_economia WHERE cvegeo = ?1 LIMIT 1",
@@ -410,7 +471,10 @@ fn obtener_serie_poblacion(
         }
     }
     if nomgeo.is_empty() {
-        if let Ok(nom) = conn.query_row(
+        if cvegeo == "00" {
+            nomgeo = "Estados Unidos Mexicanos (Nacional)".to_string();
+            es_estatal = true;
+        } else if let Ok(nom) = conn.query_row(
             "SELECT nomgeo FROM cat_municipios WHERE cvegeo = ?1 LIMIT 1",
             params![cvegeo],
             |r| r.get::<_, String>(0),
@@ -432,9 +496,6 @@ fn obtener_serie_poblacion(
     (cve_ent, nomgeo, es_estatal, serie)
 }
 
-/// Selecciona los 2 censos CPV más cercanos al periodo económico objetivo y aplica CAGR geométrico:
-/// r = (P2 / P1)^(1 / (t2 - t1)) - 1
-/// P_est(t_CE) = P1 * (1 + r)^(t_CE - t1)
 fn calcular_cagr_region(
     cvegeo: &str,
     cve_ent: String,
@@ -480,7 +541,6 @@ fn calcular_cagr_region(
         };
     }
 
-    // Ordenar todos los censos disponibles por cercanía al periodo económico
     let mut ordenados: Vec<(i32, f64)> = serie.iter().map(|(&a, &v)| (a, v)).collect();
     ordenados.sort_by(|a, b| {
         let da = (a.0 - periodo_objetivo).abs();
@@ -488,7 +548,6 @@ fn calcular_cagr_region(
         da.cmp(&db).then_with(|| a.0.cmp(&b.0))
     });
 
-    // Tomar los 2 más próximos y ordenarlos cronológicamente (t1 < t2)
     let mut par = [ordenados[0], ordenados[1]];
     if par[0].0 > par[1].0 {
         par.swap(0, 1);
@@ -538,9 +597,13 @@ fn calcular_cagr_region(
     }
 }
 
-/// Ejecuta el Paso 1 del Análisis Regional:
-/// 1) Sincroniza la población de cada estado/municipio participante al año económico mediante CAGR.
-/// 2) Cruza la población sincronizada con las industrias SCIAN seleccionadas para ese periodo.
+/// Ejecuta el modelo completo de Especialización Regional y Detección de Clústeres:
+/// 1) Sincronización temporal CAGR de la PTE / población al año del censo económico.
+/// 2) Cálculo de los 3 cocientes (Fregoso Jasso, 2012):
+///    - Ks (CULS) = Ts / Es
+///    - Ki (CULI) = Ti / Ei
+///    - Kc (CC)   = (Ts / Ti) / (Ti / PTE)
+/// 3) Auditoría y validación positiva de clúster: Kc > 1 y Ks > Ki.
 pub fn ejecutar_analisis_cagr_db(
     db_path: &PathBuf,
     sol: SolicitudAnalisisCAGR,
@@ -557,12 +620,27 @@ pub fn ejecutar_analisis_cagr_db(
 
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     let indicador_cpv = if sol.indicador_cpv.trim().is_empty() {
-        "1002000001"
+        "EDAD_LABORAL"
     } else {
         sol.indicador_cpv.trim()
     };
+    let modo_padre = if sol.modo_padre_scian.trim().is_empty() {
+        "AUTO"
+    } else {
+        sol.modo_padre_scian.trim()
+    };
+    let modo_pte = if sol.modo_pte.trim().is_empty() {
+        "PROPIO"
+    } else {
+        sol.modo_pte.trim()
+    };
 
-    // Deduplicar destinos y códigos manteniendo orden
+    let anio_demografico = if sol.usar_anio_fiscal {
+        sol.periodo_economico - 1
+    } else {
+        sol.periodo_economico
+    };
+
     let mut cvegeos_unicos = Vec::new();
     let mut vistos_geo = HashSet::new();
     for g in &sol.cvegeos {
@@ -581,7 +659,7 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // 1. Calcular CAGR poblacional para cada región participante
+    // 1. Sincronizar población (CAGR) para cada región participante
     let mut filas_cagr = Vec::with_capacity(cvegeos_unicos.len());
     let mut mapa_cagr_por_geo: HashMap<String, FilaPoblacionCAGR> = HashMap::new();
 
@@ -594,22 +672,48 @@ pub fn ejecutar_analisis_cagr_db(
             nomgeo,
             es_estatal,
             &serie,
-            sol.periodo_economico,
+            anio_demografico,
         );
         mapa_cagr_por_geo.insert(cvegeo.clone(), fila.clone());
         filas_cagr.push(fila);
     }
 
-    // 2. Cargar descripciones SCIAN y datos económicos del periodo seleccionado
+    // Calcular referencias auxiliares de PTE si el usuario eligió NACIONAL o ESTATAL
+    let pte_nacional_ref: f64 = if modo_pte == "NACIONAL" {
+        let (ent, nom, es_est, serie) = obtener_serie_poblacion(&conn, "00", indicador_cpv);
+        calcular_cagr_region("00", ent, nom, es_est, &serie, anio_demografico).poblacion_estimada
+    } else {
+        0.0
+    };
+
+    let mut pte_estatal_ref: HashMap<String, f64> = HashMap::new();
+    if modo_pte == "ESTATAL" {
+        let ents_unicas: HashSet<String> = filas_cagr.iter().map(|f| f.cve_ent.clone()).collect();
+        for ent_key in ents_unicas {
+            let (ent, nom, es_est, serie) =
+                obtener_serie_poblacion(&conn, &ent_key, indicador_cpv);
+            let est_val = calcular_cagr_region(&ent_key, ent, nom, es_est, &serie, anio_demografico)
+                .poblacion_estimada;
+            pte_estatal_ref.insert(ent_key, est_val);
+        }
+    }
+
+    let poblacion_total_estimada: f64 = filas_cagr.iter().map(|f| f.poblacion_estimada).sum();
+
+    // 2. Identificar claves SCIAN necesarias (objetivos + sus industrias padre)
+    let mut codigos_necesarios: HashSet<String> = HashSet::new();
+    for cod in &codigos_unicos {
+        codigos_necesarios.insert(cod.clone());
+        codigos_necesarios.insert(deducir_codigo_padre(cod, modo_padre));
+    }
+
     let mut desc_scian: HashMap<String, String> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT codigo_scian, descripcion_scian FROM cat_scian WHERE periodo = ?1",
     ) {
-        if let Ok(rows) =
-            stmt.query_map(params![sol.periodo_economico], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-        {
+        if let Ok(rows) = stmt.query_map(params![sol.periodo_economico], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
             for (c, d) in rows.flatten() {
                 desc_scian.insert(c.trim().to_string(), d.trim().to_string());
             }
@@ -619,7 +723,6 @@ pub fn ejecutar_analisis_cagr_db(
     // (cvegeo, codigo_scian) -> (descripcion, ue, po, es_confidencial)
     let mut mapa_saic: HashMap<(String, String), (String, f64, f64, bool)> = HashMap::new();
     let set_geo: HashSet<&str> = cvegeos_unicos.iter().map(|s| s.as_str()).collect();
-    let set_cod: HashSet<&str> = codigos_unicos.iter().map(|s| s.as_str()).collect();
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT cvegeo, codigo_scian, descripcion_scian, unidades_economicas, personal_ocupado, es_confidencial
@@ -639,7 +742,7 @@ pub fn ejecutar_analisis_cagr_db(
             for (geo, cod, desc, ue, po, conf) in rows.flatten() {
                 let g = geo.trim();
                 let c = cod.trim();
-                if set_geo.contains(g) && set_cod.contains(c) {
+                if set_geo.contains(g) && codigos_necesarios.contains(c) {
                     let d = desc.trim().to_string();
                     if !d.is_empty() {
                         desc_scian.entry(c.to_string()).or_insert_with(|| d.clone());
@@ -650,72 +753,178 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // 3. Construir matriz integrada (Región participante × Industria SCIAN)
-    let mut filas_matriz = Vec::new();
+    // 3. Ejecutar el cálculo de los 3 cocientes (Ks, Ki, Kc) y validación de clúster
+    let mut filas_clusters = Vec::new();
     let mut total_ue = 0.0;
     let mut total_po = 0.0;
+    let mut total_validos = 0usize;
+    let mut total_clusters_detectados = 0usize;
+    let mut total_descartados = 0usize;
 
     for cvegeo in &cvegeos_unicos {
         let Some(info_cagr) = mapa_cagr_por_geo.get(cvegeo) else {
             continue;
         };
 
+        let pte_aplicada = match modo_pte {
+            "NACIONAL" => pte_nacional_ref,
+            "ESTATAL" => *pte_estatal_ref.get(&info_cagr.cve_ent).unwrap_or(&0.0),
+            "SUMA_SELECCION" => poblacion_total_estimada,
+            _ => info_cagr.poblacion_estimada,
+        };
+
         for cod in &codigos_unicos {
-            let (desc, ue, po, es_conf, tiene_dato_saic) =
-                if let Some((d, u, p, cf)) = mapa_saic.get(&(cvegeo.clone(), cod.clone())) {
-                    (d.clone(), *u, *p, *cf, true)
-                } else {
-                    let d = desc_scian
+            let cod_padre = deducir_codigo_padre(cod, modo_padre);
+            let dato_sector = mapa_saic.get(&(cvegeo.clone(), cod.clone()));
+            let dato_padre = mapa_saic.get(&(cvegeo.clone(), cod_padre.clone()));
+
+            let (desc_sector, es, ts, conf_s) = match dato_sector {
+                Some((d, ue, po, cf)) => (d.clone(), *ue, *po, *cf),
+                None => (
+                    desc_scian
                         .get(cod)
                         .cloned()
-                        .unwrap_or_else(|| format!("Actividad SCIAN {}", cod));
-                    (d, 0.0, 0.0, false, false)
-                };
-
-            total_ue += ue;
-            total_po += po;
-
-            let po_por_mil_hab = if info_cagr.poblacion_estimada > 0.0 && po > 0.0 {
-                (po / info_cagr.poblacion_estimada) * 1000.0
-            } else {
-                0.0
+                        .unwrap_or_else(|| format!("Actividad SCIAN {}", cod)),
+                    0.0,
+                    0.0,
+                    false,
+                ),
             };
 
-            filas_matriz.push(FilaMatrizAnalisis {
+            let (desc_padre, ei, ti, conf_i) = match dato_padre {
+                Some((d, ue, po, cf)) => (d.clone(), *ue, *po, *cf),
+                None => (
+                    desc_scian
+                        .get(&cod_padre)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Industria padre {}", cod_padre)),
+                    0.0,
+                    0.0,
+                    false,
+                ),
+            };
+
+            total_ue += es;
+            total_po += ts;
+
+            let es_confidencial = conf_s || conf_i;
+
+            // Fase III: Auditoría y validación de datos completos
+            let (datos_completos, observacion_incompleto) = if es_confidencial {
+                (false, "Reservado Art. 38 (LSNIEG)".to_string())
+            } else if dato_sector.is_none() || ts <= 0.0 || es <= 0.0 {
+                (false, format!("Sin actividad registrada en {}", cod))
+            } else if dato_padre.is_none() || ti <= 0.0 || ei <= 0.0 {
+                (
+                    false,
+                    format!("Falta industria padre {} en SQLite", cod_padre),
+                )
+            } else if pte_aplicada <= 0.0 {
+                let msg = match modo_pte {
+                    "NACIONAL" => "Falta CPV Nacional (00) en SQLite".to_string(),
+                    "ESTATAL" => format!("Falta CPV Estatal ({}) en SQLite", info_cagr.cve_ent),
+                    _ => "Falta población CPV (PTE) en SQLite".to_string(),
+                };
+                (false, msg)
+            } else {
+                (true, String::new())
+            };
+
+            let ks = if es > 0.0 { ts / es } else { 0.0 };
+            let ki = if ei > 0.0 { ti / ei } else { 0.0 };
+
+            let (kc, cumple_kc, cumple_cul, es_cluster, observacion) = if datos_completos {
+                total_validos += 1;
+                // Ecuación [13]: CC = (TTS / TTI) / (TTI / PTE)
+                let num = ts / ti;
+                let den = ti / pte_aplicada;
+                let kc_val = if den > 0.0 { num / den } else { 0.0 };
+                let ok_kc = kc_val > 1.0;
+                // Ecuación [14]: CULS > CULI (Ks > Ki)
+                let ok_cul = ks > ki;
+                let ok_cluster = ok_kc && ok_cul;
+
+                if ok_cluster {
+                    total_clusters_detectados += 1;
+                }
+
+                let obs = if ok_cluster {
+                    "Clúster detectado (Kc > 1 y Ks > Ki)".to_string()
+                } else if !ok_kc && !ok_cul {
+                    "No cumple Kc > 1 ni Ks > Ki".to_string()
+                } else if !ok_kc {
+                    "No cumple Kc > 1".to_string()
+                } else {
+                    "No cumple Ks > Ki (escala menor a industria padre)".to_string()
+                };
+
+                (kc_val, ok_kc, ok_cul, ok_cluster, obs)
+            } else {
+                total_descartados += 1;
+                (0.0, false, false, false, observacion_incompleto)
+            };
+
+            filas_clusters.push(FilaEspecializacionCluster {
                 cvegeo: cvegeo.clone(),
                 cve_ent: info_cagr.cve_ent.clone(),
                 nomgeo: info_cagr.nomgeo.clone(),
+                es_estatal: info_cagr.es_estatal,
                 codigo_scian: cod.clone(),
-                descripcion_scian: desc,
+                descripcion_scian: desc_sector,
+                codigo_padre: cod_padre,
+                descripcion_padre: desc_padre,
                 periodo_economico: sol.periodo_economico,
-                poblacion_estimada: info_cagr.poblacion_estimada,
-                cagr_anual_pct: info_cagr.cagr_anual_pct,
-                unidades_economicas: ue,
-                personal_ocupado: po,
-                po_por_mil_hab,
-                es_confidencial: es_conf,
-                tiene_dato_saic,
+                anio_demografico,
+                ts,
+                ti,
+                es,
+                ei,
+                pte: pte_aplicada,
+                ks,
+                ki,
+                kc,
+                cumple_kc,
+                cumple_cul,
+                es_cluster,
+                es_confidencial,
+                datos_completos,
+                observacion,
             });
         }
     }
+
+    // Ordenar mostrando primero los clústeres positivos por orden geográfico
+    filas_clusters.sort_by(|a, b| {
+        b.es_cluster
+            .cmp(&a.es_cluster)
+            .then_with(|| b.datos_completos.cmp(&a.datos_completos))
+            .then_with(|| a.codigo_scian.cmp(&b.codigo_scian))
+            .then_with(|| a.nomgeo.cmp(&b.nomgeo))
+    });
 
     let regiones_sincronizadas = filas_cagr
         .iter()
         .filter(|f| f.estatus == "Sincronizado")
         .count();
     let regiones_con_advertencia = filas_cagr.len().saturating_sub(regiones_sincronizadas);
-    let poblacion_total_estimada: f64 = filas_cagr.iter().map(|f| f.poblacion_estimada).sum();
 
     Ok(ResultadoAnalisisCAGR {
         periodo_economico: sol.periodo_economico,
+        anio_demografico,
         indicador_cpv_label: etiqueta_indicador_cpv(indicador_cpv),
+        modo_padre_label: etiqueta_modo_padre(modo_padre),
+        modo_pte_label: etiqueta_modo_pte(modo_pte),
         regiones_participantes: filas_cagr.len(),
         regiones_sincronizadas,
         regiones_con_advertencia,
         poblacion_total_estimada,
+        total_evaluados: filas_clusters.len(),
+        total_validos,
+        total_clusters_detectados,
+        total_descartados_incompletos: total_descartados,
         total_unidades_economicas: total_ue,
         total_personal_ocupado: total_po,
         filas_cagr,
-        filas_matriz,
+        filas_clusters,
     })
 }

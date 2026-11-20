@@ -14,22 +14,22 @@ export default function Sidebar({
   const menu: { id: VistaMenu; titulo: string; sub: string }[] = [
     {
       id: "DESCARGAR",
-      titulo: "1. Descargar Datos",
+      titulo: "Descargar Datos",
       sub: "INEGI • CPV & SAIC",
     },
     {
       id: "CONSULTA",
-      titulo: "2. Construir Consulta",
+      titulo: "Construir Consulta",
       sub: "Tablas Locales CPV & SAIC",
     },
     {
       id: "ANALISIS",
-      titulo: "3. Análisis Regional",
+      titulo: "Análisis Regional",
       sub: "CAGR • Población & SCIAN",
     },
     {
       id: "CONFIGURACION",
-      titulo: "4. Configuración",
+      titulo: "Configuración",
       sub: "Token BISE y Limpieza BD",
     },
   ];

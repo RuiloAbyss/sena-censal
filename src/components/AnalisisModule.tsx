@@ -52,40 +52,65 @@ interface FilaPoblacionCAGR {
   estatus: string;
 }
 
-interface FilaMatrizAnalisis {
+interface FilaEspecializacionCluster {
   cvegeo: string;
   cve_ent: string;
   nomgeo: string;
+  es_estatal: boolean;
   codigo_scian: string;
   descripcion_scian: string;
+  codigo_padre: string;
+  descripcion_padre: string;
   periodo_economico: number;
-  poblacion_estimada: number;
-  cagr_anual_pct: number;
-  unidades_economicas: number;
-  personal_ocupado: number;
-  po_por_mil_hab: number;
+  anio_demografico: number;
+  ts: number;
+  ti: number;
+  es: number;
+  ei: number;
+  pte: number;
+  ks: number;
+  ki: number;
+  kc: number;
+  cumple_kc: boolean;
+  cumple_cul: boolean;
+  es_cluster: boolean;
   es_confidencial: boolean;
-  tiene_dato_saic: boolean;
+  datos_completos: boolean;
+  observacion: string;
 }
 
 interface ResultadoAnalisisCAGR {
   periodo_economico: number;
+  anio_demografico: number;
   indicador_cpv_label: string;
+  modo_padre_label: string;
+  modo_pte_label: string;
   regiones_participantes: number;
   regiones_sincronizadas: number;
   regiones_con_advertencia: number;
   poblacion_total_estimada: number;
+  total_evaluados: number;
+  total_validos: number;
+  total_clusters_detectados: number;
+  total_descartados_incompletos: number;
   total_unidades_economicas: number;
   total_personal_ocupado: number;
   filas_cagr: FilaPoblacionCAGR[];
-  filas_matriz: FilaMatrizAnalisis[];
+  filas_clusters: FilaEspecializacionCluster[];
 }
 
 const BASES_DEMOGRAFICAS = [
+  { id: "EDAD_LABORAL", label: "PTE (15 a 64 años)" },
   { id: "1002000001", label: "Población total" },
-  { id: "EDAD_LABORAL", label: "Edad laboral (15 a 64 años)" },
-  { id: "1002000002", label: "Población hombres" },
-  { id: "1002000003", label: "Población mujeres" },
+  { id: "1002000002", label: "Hombres" },
+  { id: "1002000003", label: "Mujeres" },
+];
+
+const MODOS_PTE = [
+  { id: "PROPIO", label: "PTE de cada región" },
+  { id: "NACIONAL", label: "PTE Nacional (00)" },
+  { id: "ESTATAL", label: "PTE Estatal padre" },
+  { id: "SUMA_SELECCION", label: "Suma participantes" },
 ];
 
 export default function AnalisisModule({ versionDatos = 0 }: Props) {
@@ -97,9 +122,13 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
   });
   const [cargandoOpciones, setCargandoOpciones] = useState(false);
 
-  // Parámetros del análisis
-  const [periodoEconomico, setPeriodoEconomico] = useState<number>(2019);
-  const [indicadorCpv, setIndicadorCpv] = useState<string>("1002000001");
+  // Parámetros del modelo
+  const [periodoEconomico, setPeriodoEconomico] = useState<number>(2024);
+  const [usarAnioFiscal, setUsarAnioFiscal] = useState<boolean>(true);
+  const [indicadorCpv, setIndicadorCpv] = useState<string>("EDAD_LABORAL");
+  const [modoPte, setModoPte] = useState<string>("PROPIO");
+  const [modoPadreScian, setModoPadreScian] = useState<string>("AUTO");
+
   const [entidadFiltro, setEntidadFiltro] = useState<string>("TODAS");
   const [busquedaRegion, setBusquedaRegion] = useState<string>("");
   const [regionesSel, setRegionesSel] = useState<string[]>([]);
@@ -112,8 +141,11 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
   const [calculando, setCalculando] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [resultado, setResultado] = useState<ResultadoAnalisisCAGR | null>(null);
-  const [vistaTabla, setVistaTabla] = useState<"CAGR" | "MATRIZ">("CAGR");
-  const [soloConActividadSaic, setSoloConActividadSaic] = useState(false);
+  const [vistaTabla, setVistaTabla] = useState<"CLUSTERS" | "CAGR">("CLUSTERS");
+  const [soloClustersPositivos, setSoloClustersPositivos] =
+    useState<boolean>(false);
+  const [descartarIncompletos, setDescartarIncompletos] =
+    useState<boolean>(true);
   const [busquedaResultados, setBusquedaResultados] = useState("");
 
   async function cargarOpciones() {
@@ -138,7 +170,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
     cargarOpciones();
   }, [versionDatos]);
 
-  // Regiones visibles en el selector
   const regionesVisibles = useMemo(() => {
     const q = busquedaRegion.trim().toLowerCase();
     return opciones.regiones.filter((r) => {
@@ -153,13 +184,11 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
     });
   }, [opciones.regiones, entidadFiltro, busquedaRegion]);
 
-  // Industrias disponibles para el periodo económico activo
   const industriasDelPeriodo = useMemo(
     () => opciones.industrias.filter((i) => i.periodo === periodoEconomico),
     [opciones.industrias, periodoEconomico]
   );
 
-  // Limpiar selecciones de industrias que no existan en el nuevo periodo
   useEffect(() => {
     const setValidas = new Set(industriasDelPeriodo.map((i) => i.codigo_scian));
     setIndustriasSel((prev) => prev.filter((c) => setValidas.has(c)));
@@ -193,7 +222,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
   function agregarRegionesVisibles(modo: "TODAS" | "ESTATALES" | "MUNICIPALES") {
     const filtradas = regionesVisibles.filter((r) => {
-      if (modo === "ESTATALES") return r.es_estatal;
+      if (modo === "ESTATALES") return r.es_estatal && r.cvegeo !== "00";
       if (modo === "MUNICIPALES") return !r.es_estatal;
       return true;
     });
@@ -231,15 +260,42 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
           codigos_scian: industriasSel,
           periodo_economico: periodoEconomico,
           indicador_cpv: indicadorCpv,
+          usar_anio_fiscal: usarAnioFiscal,
+          modo_padre_scian: modoPadreScian,
+          modo_pte: modoPte,
         },
       });
       setResultado(res);
+      setVistaTabla("CLUSTERS");
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
       setCalculando(false);
     }
   }
+
+  const filasClustersFiltradas = useMemo(() => {
+    if (!resultado) return [];
+    const q = busquedaResultados.trim().toLowerCase();
+    return resultado.filas_clusters.filter((f) => {
+      if (soloClustersPositivos && !f.es_cluster) return false;
+      if (descartarIncompletos && !f.datos_completos) return false;
+      if (!q) return true;
+      return (
+        f.cvegeo.toLowerCase().includes(q) ||
+        f.nomgeo.toLowerCase().includes(q) ||
+        f.codigo_scian.toLowerCase().includes(q) ||
+        f.codigo_padre.toLowerCase().includes(q) ||
+        f.descripcion_scian.toLowerCase().includes(q) ||
+        f.observacion.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    resultado,
+    busquedaResultados,
+    soloClustersPositivos,
+    descartarIncompletos,
+  ]);
 
   const filasCagrFiltradas = useMemo(() => {
     if (!resultado) return [];
@@ -253,50 +309,24 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
     );
   }, [resultado, busquedaResultados]);
 
-  const filasMatrizFiltradas = useMemo(() => {
-    if (!resultado) return [];
-    const q = busquedaResultados.trim().toLowerCase();
-    return resultado.filas_matriz.filter((f) => {
-      if (
-        soloConActividadSaic &&
-        f.unidades_economicas <= 0 &&
-        f.personal_ocupado <= 0
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        f.cvegeo.toLowerCase().includes(q) ||
-        f.nomgeo.toLowerCase().includes(q) ||
-        f.codigo_scian.toLowerCase().includes(q) ||
-        f.descripcion_scian.toLowerCase().includes(q)
-      );
-    });
-  }, [resultado, busquedaResultados, soloConActividadSaic]);
-
   function exportarCsv() {
     if (!resultado) return;
     let csv = "";
     let filename = "";
 
-    if (vistaTabla === "CAGR") {
-      filename = `analisis_cagr_cpv_${resultado.periodo_economico}.csv`;
+    if (vistaTabla === "CLUSTERS") {
+      filename = `especializacion_clusters_${resultado.anio_demografico}.csv`;
       csv =
-        "CVEGEO,Region,Tipo,Anio_Censo_1,Poblacion_1,Anio_Censo_2,Poblacion_2,CAGR_Anual_Pct,Periodo_Objetivo,Poblacion_Estimada,Metodo,Estatus\n";
-      for (const r of filasCagrFiltradas) {
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.es_estatal ? "Estatal" : "Municipal"}",${r.anio_censo_1},${r.poblacion_1},${r.anio_censo_2},${r.poblacion_2},${r.cagr_anual_pct.toFixed(6)},${r.periodo_objetivo},${r.poblacion_estimada.toFixed(2)},"${r.metodo}","${r.estatus}"\n`;
+        "CVEGEO,Ubicacion,SCIAN,Actividad_Sector,SCIAN_Padre,Ts,Ti,Es,Ei,PTE,Ks,Ki,Kc,Es_Cluster,Observacion\n";
+      for (const r of filasClustersFiltradas) {
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}","${r.codigo_padre}",${r.ts},${r.ti},${r.es},${r.ei},${r.pte.toFixed(2)},${r.ks.toFixed(3)},${r.ki.toFixed(3)},${r.kc.toFixed(3)},"${r.es_cluster ? "Sí" : "No"}","${r.observacion.replace(/"/g, '""')}"\n`;
       }
     } else {
-      filename = `analisis_matriz_cagr_saic_${resultado.periodo_economico}.csv`;
+      filename = `analisis_cagr_pte_${resultado.anio_demografico}.csv`;
       csv =
-        "CVEGEO,Region,Codigo_SCIAN,Actividad_Economica,Periodo_Economico,Poblacion_Estimada_CAGR,CAGR_Anual_Pct,Unidades_Economicas,Personal_Ocupado,PO_por_1000_Hab,Estatus\n";
-      for (const r of filasMatrizFiltradas) {
-        const estatus = r.es_confidencial
-          ? "Reservado Art.38"
-          : r.tiene_dato_saic
-            ? "Publico"
-            : "Sin dato SAIC";
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}",${r.periodo_economico},${r.poblacion_estimada.toFixed(2)},${r.cagr_anual_pct.toFixed(6)},${r.unidades_economicas},${r.personal_ocupado},${r.po_por_mil_hab.toFixed(4)},"${estatus}"\n`;
+        "CVEGEO,Region,Tipo,Anio_Censo_1,Poblacion_1,Anio_Censo_2,Poblacion_2,CAGR_Anual_Pct,Anio_Objetivo,PTE_Estimada,Metodo,Estatus\n";
+      for (const r of filasCagrFiltradas) {
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.es_estatal ? "Estatal" : "Municipal"}",${r.anio_censo_1},${r.poblacion_1},${r.anio_censo_2},${r.poblacion_2},${r.cagr_anual_pct.toFixed(6)},${r.periodo_objetivo},${r.poblacion_estimada.toFixed(2)},"${r.metodo}","${r.estatus}"\n`;
       }
     }
 
@@ -311,17 +341,19 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
   return (
     <div className="space-y-5">
-      {/* CABECERA */}
+      {/* PANEL DE CONFIGURACIÓN DEL ANÁLISIS */}
       <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
             <h2 className="text-sm font-bold text-white">
-              Análisis Regional — Paso 1: Sincronización Demográfica (CAGR)
+              Análisis de Especialización Económica y Detección de Clústeres
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Extrapola o interpola la población al año del Censo Económico usando
-              los <strong>2 censos CPV más próximos</strong> para las regiones e
-              industrias participantes.
+              Sincronización demográfica <strong>CAGR</strong> + cálculo de{" "}
+              <strong className="text-emerald-400 font-mono">Ks (CULS)</strong>,{" "}
+              <strong className="text-cyan-400 font-mono">Ki (CULI)</strong> y{" "}
+              <strong className="text-amber-300 font-mono">Kc (CC)</strong> con
+              validación positiva de clústeres.
             </p>
           </div>
 
@@ -347,8 +379,8 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
               <CheckCircleIcon className="w-4 h-4" />
               <span>
                 {calculando
-                  ? "Calculando CAGR..."
-                  : `Calcular CAGR (${regionesSel.length} reg. × ${industriasSel.length} ind.)`}
+                  ? "Calculando..."
+                  : `Ejecutar Análisis (${regionesSel.length} reg. × ${industriasSel.length} ind.)`}
               </span>
             </button>
           </div>
@@ -360,15 +392,16 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
           </div>
         )}
 
-        {/* FILA 1: PERIODO ECONÓMICO Y BASE DEMOGRÁFICA */}
+        {/* FILA 1: PARÁMETROS DEL MODELO */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-6 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2">
+          {/* Periodo Económico */}
+          <div className="lg:col-span-4 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              1. Periodo Económico (SAIC descargado)
+              1. Periodo Económico (SAIC)
             </div>
             {opciones.periodos_saic.length === 0 ? (
               <div className="text-xs text-amber-300 font-mono">
-                Aún no hay datos SAIC en SQLite. Descarga primero en el módulo SAIC.
+                Sin datos SAIC en SQLite. Descarga primero en el módulo SAIC.
               </div>
             ) : (
               <div className="flex flex-wrap gap-1.5">
@@ -390,11 +423,26 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                 })}
               </div>
             )}
+            <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer pt-1">
+              <input
+                type="checkbox"
+                checked={usarAnioFiscal}
+                onChange={(e) => setUsarAnioFiscal(e.target.checked)}
+              />
+              <span>
+                Usar año fiscal para CAGR (
+                <strong className="font-mono text-cyan-300">
+                  {usarAnioFiscal ? periodoEconomico - 1 : periodoEconomico}
+                </strong>
+                )
+              </span>
+            </label>
           </div>
 
-          <div className="lg:col-span-6 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2">
+          {/* Base PTE y Ámbito de PTE */}
+          <div className="lg:col-span-5 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              2. Base Demográfica CPV para CAGR
+              2. Base Demográfica (PTE) y Referencia
             </div>
             <div className="flex flex-wrap gap-1.5">
               {BASES_DEMOGRAFICAS.map((b) => {
@@ -403,7 +451,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                   <button
                     key={b.id}
                     onClick={() => setIndicadorCpv(b.id)}
-                    className={`px-2.5 py-1.5 rounded-lg border text-xs transition ${
+                    className={`px-2.5 py-1 rounded-lg border text-[11px] transition ${
                       act
                         ? "bg-cyan-600/20 border-cyan-500 text-white font-semibold"
                         : "bg-[#111726] border-slate-800 text-slate-400 hover:border-slate-700"
@@ -414,16 +462,86 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                 );
               })}
             </div>
+            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-800/80">
+              {MODOS_PTE.map((m) => {
+                const act = modoPte === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    onClick={() => setModoPte(m.id)}
+                    className={`px-2 py-1 rounded border text-[10px] font-mono transition ${
+                      act
+                        ? "bg-emerald-600/20 border-emerald-500 text-emerald-200 font-bold"
+                        : "bg-[#111726] border-slate-800 text-slate-400 hover:border-slate-700"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Industria Padre (Ti / Ei) */}
+          <div className="lg:col-span-3 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+              3. Industria Padre (Ti / Ei)
+            </div>
+            <div className="space-y-1.5">
+              <label
+                className={`flex items-start gap-2 p-2 rounded border text-xs cursor-pointer ${
+                  modoPadreScian === "AUTO"
+                    ? "bg-emerald-950/30 border-emerald-500/50 text-white"
+                    : "bg-[#111726] border-slate-800 text-slate-400"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="modoPadre"
+                  checked={modoPadreScian === "AUTO"}
+                  onChange={() => setModoPadreScian("AUTO")}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold">Padre SCIAN inmediato</div>
+                  <div className="text-[10px] text-slate-400 font-mono">
+                    Ej: 33993 → 3399
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-2 p-2 rounded border text-xs cursor-pointer ${
+                  modoPadreScian === "SECTOR_31_33"
+                    ? "bg-emerald-950/30 border-emerald-500/50 text-white"
+                    : "bg-[#111726] border-slate-800 text-slate-400"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="modoPadre"
+                  checked={modoPadreScian === "SECTOR_31_33"}
+                  onChange={() => setModoPadreScian("SECTOR_31_33")}
+                  className="mt-0.5"
+                />
+                <div>
+                  <div className="font-semibold">Sector 31-33 completo</div>
+                  <div className="text-[10px] text-slate-400 font-mono">
+                    Manufactura total
+                  </div>
+                </div>
+              </label>
+            </div>
           </div>
         </div>
 
-        {/* FILA 2: SELECTOR DE REGIONES E INDUSTRIAS */}
+        {/* FILA 2: SELECTORES DE REGIONES E INDUSTRIAS */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Regiones participantes */}
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                3. Estados / Municipios Participantes ({regionesSel.length} sel.)
+                4. Estados / Municipios Participantes ({regionesSel.length} sel.)
               </h3>
               <div className="flex flex-wrap items-center gap-1">
                 <button
@@ -480,7 +598,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
               />
             </div>
 
-            <div className="max-h-64 overflow-y-auto space-y-1 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
+            <div className="max-h-60 overflow-y-auto space-y-1 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
               {regionesVisibles.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 font-mono">
                   No hay estados ni municipios descargados en SQLite todavía.
@@ -534,7 +652,9 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                               : "bg-slate-800 text-slate-500"
                           }`}
                         >
-                          {tieneSaicPeriodo ? `CE ${periodoEconomico}` : "Sin SAIC"}
+                          {tieneSaicPeriodo
+                            ? `CE ${periodoEconomico}`
+                            : "Sin SAIC"}
                         </span>
                       </div>
                     </label>
@@ -548,7 +668,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                4. Industrias SCIAN ({industriasSel.length} sel.)
+                5. Industrias Objetivo SCIAN ({industriasSel.length} sel.)
               </h3>
               <div className="flex items-center gap-1">
                 {[0, 2, 3, 4, 5, 6].map((n) => (
@@ -572,7 +692,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                 type="text"
                 value={busquedaIndustria}
                 onChange={(e) => setBusquedaIndustria(e.target.value)}
-                placeholder="Buscar clave 311, 334, 336..."
+                placeholder="Buscar clave (ej. 33993, 334, 311)..."
                 className="flex-1 bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
               />
               <button
@@ -592,7 +712,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
               )}
             </div>
 
-            <div className="max-h-64 overflow-y-auto space-y-1 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
+            <div className="max-h-60 overflow-y-auto space-y-1 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
               {industriasVisibles.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 font-mono">
                   No hay industrias descargadas para CE {periodoEconomico}.
@@ -634,81 +754,97 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
         <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
           {/* KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+            <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-emerald-500/30">
               <div className="text-[10px] font-mono uppercase text-slate-400">
-                Sincronización Objetivo
+                Clústeres Detectados (Sí)
               </div>
-              <div className="text-lg font-mono font-bold text-emerald-400 mt-1">
-                CE {resultado.periodo_economico}
-              </div>
-              <div className="text-[11px] text-slate-400 truncate">
-                Base: {resultado.indicador_cpv_label}
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
-              <div className="text-[10px] font-mono uppercase text-slate-400">
-                Regiones Sincronizadas
-              </div>
-              <div className="text-lg font-mono font-bold text-white mt-1">
-                {resultado.regiones_sincronizadas} /{" "}
-                {resultado.regiones_participantes}
+              <div className="text-xl font-mono font-bold text-emerald-400 mt-1">
+                {resultado.total_clusters_detectados}{" "}
+                <span className="text-xs font-normal text-slate-400">
+                  / {resultado.total_validos} válidos
+                </span>
               </div>
               <div className="text-[11px] text-slate-400">
-                {resultado.regiones_con_advertencia > 0
-                  ? `${resultado.regiones_con_advertencia} con advertencia CPV`
-                  : "Todas con 2 censos CPV"}
+                Cumplen Kc &gt; 1 y Ks &gt; Ki
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
               <div className="text-[10px] font-mono uppercase text-slate-400">
-                Población Estimada (CAGR)
+                Corte Temporal Aplicado
               </div>
               <div className="text-lg font-mono font-bold text-cyan-300 mt-1">
-                {Math.round(resultado.poblacion_total_estimada).toLocaleString(
-                  "es-MX"
-                )}
+                CE {resultado.periodo_economico}{" "}
+                <span className="text-xs font-normal text-slate-400">
+                  (PTE {resultado.anio_demografico})
+                </span>
               </div>
-              <div className="text-[11px] text-slate-400">
-                Suma de regiones seleccionadas
+              <div className="text-[11px] text-slate-400 truncate">
+                {resultado.modo_pte_label}
               </div>
             </div>
 
             <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
               <div className="text-[10px] font-mono uppercase text-slate-400">
-                Actividad SAIC Seleccionada
+                Auditoría de Registros
+              </div>
+              <div className="text-lg font-mono font-bold text-white mt-1">
+                {resultado.total_validos} completos
+              </div>
+              <div className="text-[11px] text-amber-300">
+                {resultado.total_descartados_incompletos} incompletos / Art. 38
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+              <div className="text-[10px] font-mono uppercase text-slate-400">
+                Masa del Sector Evaluado
               </div>
               <div className="text-lg font-mono font-bold text-white mt-1">
                 {resultado.total_personal_ocupado.toLocaleString("es-MX")}{" "}
-                <span className="text-xs font-normal text-slate-400">PO</span>
+                <span className="text-xs font-normal text-slate-400">Ts</span>
               </div>
               <div className="text-[11px] text-emerald-300 font-mono">
-                {resultado.total_unidades_economicas.toLocaleString("es-MX")} UE
+                {resultado.total_unidades_economicas.toLocaleString("es-MX")} Es
               </div>
             </div>
           </div>
 
-          {/* Fórmula aplicada */}
-          <div className="px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800/80 text-[11px] font-mono text-slate-300 flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Fórmula CAGR:{" "}
-              <strong className="text-emerald-400">
-                r = (P₂ / P₁)^(1 / (t₂ - t₁)) - 1
-              </strong>{" "}
-              •{" "}
-              <strong className="text-cyan-400">
-                P_est({resultado.periodo_economico}) = P₁ × (1 + r)^({resultado.periodo_economico} - t₁)
-              </strong>
-            </span>
-            <span className="text-slate-500">
-              t₁ y t₂ = 2 censos CPV más próximos
+          {/* Fórmulas del modelo */}
+          <div className="px-3.5 py-2.5 rounded-lg bg-[#0B0F17] border border-slate-800/80 text-[11px] font-mono text-slate-300 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <span>
+                <strong className="text-emerald-400">Ks (CULS)</strong> = Ts / Es
+              </span>
+              <span>•</span>
+              <span>
+                <strong className="text-cyan-400">Ki (CULI)</strong> = Ti / Ei
+              </span>
+              <span>•</span>
+              <span>
+                <strong className="text-amber-300">Kc (CC)</strong> = (Ts / Ti) /
+                (Ti / PTE)
+              </span>
+            </div>
+            <span className="text-emerald-300">
+              ¿Es Clúster? = Sí si Kc &gt; 1 y Ks &gt; Ki
             </span>
           </div>
 
-          {/* Barra de sub-pestañas y exportación */}
+          {/* Sub-pestañas y filtros */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
             <div className="flex items-center gap-2">
+              <button
+                onClick={() => setVistaTabla("CLUSTERS")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                  vistaTabla === "CLUSTERS"
+                    ? "bg-emerald-600/20 border-emerald-500 text-white"
+                    : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
+                }`}
+              >
+                1. Tabla de Especialización y Clústeres (
+                {filasClustersFiltradas.length})
+              </button>
               <button
                 onClick={() => setVistaTabla("CAGR")}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
@@ -717,38 +853,43 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                     : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
                 }`}
               >
-                1. Extrapolación Poblacional ({filasCagrFiltradas.length})
-              </button>
-              <button
-                onClick={() => setVistaTabla("MATRIZ")}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                  vistaTabla === "MATRIZ"
-                    ? "bg-emerald-600/20 border-emerald-500 text-white"
-                    : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
-                }`}
-              >
-                2. Matriz Población × Industria ({filasMatrizFiltradas.length})
+                2. Extrapolación Poblacional CAGR ({filasCagrFiltradas.length})
               </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {vistaTabla === "MATRIZ" && (
-                <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer bg-[#0B0F17] border border-slate-700 rounded px-2.5 py-1.5">
-                  <input
-                    type="checkbox"
-                    checked={soloConActividadSaic}
-                    onChange={(e) => setSoloConActividadSaic(e.target.checked)}
-                  />
-                  <span>Solo con actividad SAIC</span>
-                </label>
+              {vistaTabla === "CLUSTERS" && (
+                <>
+                  <label className="flex items-center gap-1.5 text-xs text-emerald-300 cursor-pointer bg-[#0B0F17] border border-emerald-500/30 rounded px-2.5 py-1.5">
+                    <input
+                      type="checkbox"
+                      checked={soloClustersPositivos}
+                      onChange={(e) =>
+                        setSoloClustersPositivos(e.target.checked)
+                      }
+                    />
+                    <span>Solo Clústeres (Sí)</span>
+                  </label>
+
+                  <label className="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer bg-[#0B0F17] border border-slate-700 rounded px-2.5 py-1.5">
+                    <input
+                      type="checkbox"
+                      checked={descartarIncompletos}
+                      onChange={(e) =>
+                        setDescartarIncompletos(e.target.checked)
+                      }
+                    />
+                    <span>Descartar incompletos</span>
+                  </label>
+                </>
               )}
 
               <input
                 type="text"
                 value={busquedaResultados}
                 onChange={(e) => setBusquedaResultados(e.target.value)}
-                placeholder="Filtrar resultados..."
-                className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-48"
+                placeholder="Filtrar ubicación o clave..."
+                className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-44"
               />
 
               <button
@@ -756,14 +897,161 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                 className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 text-xs text-emerald-300 flex items-center gap-1.5"
               >
                 <DownloadIcon className="w-3.5 h-3.5" />
-                <span>Exportar CSV</span>
+                <span>CSV</span>
               </button>
             </div>
           </div>
 
-          {/* TABLA 1: EXTRAPOLACIÓN POBLACIONAL CAGR */}
-          {vistaTabla === "CAGR" ? (
-            <div className="overflow-x-auto max-h-[460px]">
+          {/* TABLA 1: ESPECIALIZACIÓN Y CLÚSTERES (FORMATO TABLA 1 & TABLA 2) */}
+          {vistaTabla === "CLUSTERS" ? (
+            <div className="overflow-x-auto max-h-[500px]">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-[#0B0F17] text-slate-400 font-mono uppercase sticky top-0">
+                  <tr>
+                    <th className="p-2.5 border-b border-slate-800">
+                      Ubicación
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800">
+                      SCIAN / Padre
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Ts
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Ti
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Es
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Ei
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Ks
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Ki
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-right">
+                      Kc
+                    </th>
+                    <th className="p-2.5 border-b border-slate-800 text-center">
+                      ¿Es Clúster?
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {filasClustersFiltradas.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={10}
+                        className="p-10 text-center text-slate-500 font-mono"
+                      >
+                        No hay registros que cumplan los filtros actuales. Si
+                        aparecen descartados, desmarca "Descartar incompletos"
+                        para ver el motivo de auditoría (ej. clave padre
+                        faltante).
+                      </td>
+                    </tr>
+                  ) : (
+                    filasClustersFiltradas.map((r, idx) => (
+                      <tr
+                        key={`${r.cvegeo}-${r.codigo_scian}-${idx}`}
+                        className={`hover:bg-slate-900/60 ${
+                          r.es_cluster ? "bg-emerald-950/10" : ""
+                        }`}
+                      >
+                        <td className="p-2.5">
+                          <div className="font-medium text-slate-100">
+                            {r.nomgeo}
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-500">
+                            {r.cvegeo} • PTE:{" "}
+                            {r.pte > 0
+                              ? Math.round(r.pte).toLocaleString("es-MX")
+                              : "0"}
+                          </div>
+                        </td>
+                        <td className="p-2.5">
+                          <div className="font-mono text-[11px]">
+                            <span className="font-bold text-cyan-400">
+                              {r.codigo_scian}
+                            </span>
+                            <span className="text-slate-500 mx-1">/</span>
+                            <span className="text-slate-400">
+                              {r.codigo_padre}
+                            </span>
+                          </div>
+                          <div
+                            className="text-[10px] text-slate-400 truncate max-w-[180px]"
+                            title={r.descripcion_scian}
+                          >
+                            {r.descripcion_scian}
+                          </div>
+                        </td>
+                        <td className="p-2.5 font-mono text-right text-white">
+                          {r.ts.toLocaleString("es-MX")}
+                        </td>
+                        <td className="p-2.5 font-mono text-right text-slate-300">
+                          {r.ti.toLocaleString("es-MX")}
+                        </td>
+                        <td className="p-2.5 font-mono text-right text-emerald-300">
+                          {r.es.toLocaleString("es-MX")}
+                        </td>
+                        <td className="p-2.5 font-mono text-right text-slate-300">
+                          {r.ei.toLocaleString("es-MX")}
+                        </td>
+                        <td
+                          className={`p-2.5 font-mono text-right font-semibold ${
+                            r.cumple_cul ? "text-emerald-300" : "text-slate-300"
+                          }`}
+                        >
+                          {r.ks.toFixed(3)}
+                        </td>
+                        <td className="p-2.5 font-mono text-right text-slate-300">
+                          {r.ki.toFixed(3)}
+                        </td>
+                        <td
+                          className={`p-2.5 font-mono text-right font-bold ${
+                            r.cumple_kc ? "text-amber-300" : "text-slate-400"
+                          }`}
+                        >
+                          {r.datos_completos
+                            ? r.kc.toLocaleString("es-MX", {
+                                minimumFractionDigits: 3,
+                                maximumFractionDigits: 3,
+                              })
+                            : "—"}
+                        </td>
+                        <td className="p-2.5 text-center" title={r.observacion}>
+                          {!r.datos_completos ? (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              {r.es_confidencial ? "Art. 38" : "Incompleto"}
+                            </span>
+                          ) : r.es_cluster ? (
+                            <span className="px-2.5 py-0.5 rounded text-[11px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                              Sí
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-0.5 rounded text-[11px] font-mono bg-slate-800 text-slate-400">
+                              No
+                            </span>
+                          )}
+                          {!r.datos_completos && (
+                            <div className="text-[9px] text-amber-300/80 mt-0.5 max-w-[140px] mx-auto truncate">
+                              {r.observacion}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            /* TABLA 2: EXTRAPOLACIÓN POBLACIONAL CAGR */
+            <div className="overflow-x-auto max-h-[500px]">
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-[#0B0F17] text-slate-400 font-mono uppercase sticky top-0">
                   <tr>
@@ -785,7 +1073,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                       CAGR Anual
                     </th>
                     <th className="p-2.5 border-b border-slate-800 text-right">
-                      Pob. Est. ({resultado.periodo_economico})
+                      PTE Est. ({resultado.anio_demografico})
                     </th>
                     <th className="p-2.5 border-b border-slate-800">Método</th>
                   </tr>
@@ -843,89 +1131,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                         >
                           {r.metodo}
                         </span>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            /* TABLA 2: MATRIZ INTEGRADA POBLACIÓN SINCRONIZADA × INDUSTRIA */
-            <div className="overflow-x-auto max-h-[460px]">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-[#0B0F17] text-slate-400 font-mono uppercase sticky top-0">
-                  <tr>
-                    <th className="p-2.5 border-b border-slate-800">CVEGEO</th>
-                    <th className="p-2.5 border-b border-slate-800">Región</th>
-                    <th className="p-2.5 border-b border-slate-800">SCIAN</th>
-                    <th className="p-2.5 border-b border-slate-800">
-                      Industria
-                    </th>
-                    <th className="p-2.5 border-b border-slate-800 text-right">
-                      Pob. CAGR ({resultado.periodo_economico})
-                    </th>
-                    <th className="p-2.5 border-b border-slate-800 text-right">
-                      Unidades Econ.
-                    </th>
-                    <th className="p-2.5 border-b border-slate-800 text-right">
-                      Personal Ocup.
-                    </th>
-                    <th className="p-2.5 border-b border-slate-800 text-right">
-                      PO / 1,000 hab.
-                    </th>
-                    <th className="p-2.5 border-b border-slate-800 text-center">
-                      Estatus
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60">
-                  {filasMatrizFiltradas.map((r, idx) => (
-                    <tr
-                      key={`${r.cvegeo}-${r.codigo_scian}-${idx}`}
-                      className="hover:bg-slate-900/60"
-                    >
-                      <td className="p-2.5 font-mono font-bold text-emerald-400">
-                        {r.cvegeo}
-                      </td>
-                      <td className="p-2.5 text-slate-200">{r.nomgeo}</td>
-                      <td className="p-2.5 font-mono font-bold text-cyan-400">
-                        {r.codigo_scian}
-                      </td>
-                      <td className="p-2.5 text-slate-300">
-                        {r.descripcion_scian}
-                      </td>
-                      <td className="p-2.5 font-mono text-right text-cyan-300">
-                        {r.poblacion_estimada > 0
-                          ? Math.round(r.poblacion_estimada).toLocaleString(
-                              "es-MX"
-                            )
-                          : "—"}
-                      </td>
-                      <td className="p-2.5 font-mono text-right font-bold text-emerald-300">
-                        {r.unidades_economicas.toLocaleString("es-MX")}
-                      </td>
-                      <td className="p-2.5 font-mono text-right font-bold text-white">
-                        {r.personal_ocupado.toLocaleString("es-MX")}
-                      </td>
-                      <td className="p-2.5 font-mono text-right text-slate-200">
-                        {r.po_por_mil_hab > 0
-                          ? r.po_por_mil_hab.toFixed(2)
-                          : "0.00"}
-                      </td>
-                      <td className="p-2.5 text-center">
-                        {r.es_confidencial ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                            Art. 38
-                          </span>
-                        ) : r.tiene_dato_saic ? (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">
-                            Público
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-800 text-slate-500">
-                            Sin SAIC
-                          </span>
-                        )}
                       </td>
                     </tr>
                   ))}
