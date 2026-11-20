@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,17 +15,37 @@ pub struct SolicitudDescargaSAIC {
     pub periodos_filtro: Vec<i32>,
 }
 
-/// Verifica si un código SCIAN pertenece al sector 31-33 (claves que inician con 31, 32, 33 o "31-33")
-pub fn es_codigo_31_33(codigo: &str) -> bool {
-    let c = codigo.trim();
-    c == "31-33"
-        || c.starts_with("31")
-        || c.starts_with("32")
-        || c.starts_with("33")
+#[derive(Debug, Clone)]
+struct ParIndicadoresBise3133 {
+    id_unidades: String,
+    id_personal: String,
+    descripcion_sector: String,
 }
 
-/// Normaliza la clave geográfica al formato esperado por BISE 2.0:
-/// "00" -> "0" (Toda la República), "14" -> "14" (Estatal), "14120" -> "14120" (Municipal)
+static CACHE_PAR_31_33: OnceLock<Mutex<Option<ParIndicadoresBise3133>>> = OnceLock::new();
+
+const ID_PO_31_33_DEFAULT: &str = "5300000018";
+
+pub fn es_codigo_31_33(codigo: &str) -> bool {
+    let c = codigo.trim();
+    c == "31-33" || c.starts_with("31") || c.starts_with("32") || c.starts_with("33")
+}
+
+pub fn deducir_jerarquia_scian(codigo: &str) -> (u8, String) {
+    let limpio = codigo.trim();
+    if limpio == "31-33" || limpio.len() <= 2 {
+        return (2, String::new());
+    }
+    let len = limpio.len();
+    if len == 3 {
+        return (3, "31-33".to_string());
+    }
+    if len >= 4 && len <= 6 {
+        return (len as u8, limpio[0..len - 1].to_string());
+    }
+    (2, String::new())
+}
+
 fn normalizar_geo_bise(cvegeo: &str) -> &str {
     let limpio = cvegeo.trim();
     if limpio == "00" || limpio.is_empty() {
@@ -34,7 +55,29 @@ fn normalizar_geo_bise(cvegeo: &str) -> &str {
     }
 }
 
-/// Extrae valor numérico y bandera de confidencialidad de una observación BISE 2.0
+fn normalizar_texto(texto: &str) -> String {
+    texto
+        .to_lowercase()
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u")
+        .replace('ñ', "n")
+}
+
+fn parsear_anio_bise(obs: &Value) -> Option<i32> {
+    let tp = obs.get("TIME_PERIOD")?;
+    if let Some(n) = tp.as_i64() {
+        return Some(n as i32);
+    }
+    if let Some(s) = tp.as_str() {
+        let parte_anio = s.trim().split('/').next().unwrap_or("");
+        return parte_anio.parse::<i32>().ok();
+    }
+    None
+}
+
 fn parsear_valor_bise(obs: &Value) -> (f64, bool) {
     let exc_val = obs
         .get("OBS_EXCEPTION")
@@ -57,159 +100,168 @@ fn parsear_valor_bise(obs: &Value) -> (f64, bool) {
     }
 }
 
-pub fn deducir_jerarquia_scian(codigo: &str) -> (u8, String) {
-    let limpio = codigo.trim();
-    if limpio == "31-33" || limpio.len() <= 2 {
-        return (2, String::new());
-    }
-    let len = limpio.len();
-    if len == 3 {
-        return (3, "31-33".to_string());
-    }
-    if len >= 4 && len <= 6 {
-        return (len as u8, limpio[0..len - 1].to_string());
-    }
-    (2, String::new())
-}
+async fn consultar_descripcion_cl_indicator(
+    client: &reqwest::Client,
+    ind_id: &str,
+    token: &str,
+) -> Option<String> {
+    let url_cl = format!(
+        "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
+        ind_id, token
+    );
 
-fn extraer_scian_31_33_de_texto(texto_api: &str) -> Option<(String, String)> {
-    let limpio = texto_api.trim();
-    if limpio.is_empty() {
+    let resp = client.get(&url_cl).send().await.ok()?;
+    if !resp.status().is_success() {
         return None;
     }
 
-    let tokens: Vec<&str> = limpio.split_whitespace().collect();
-    for (idx, raw_tok) in tokens.iter().enumerate() {
-        let tok = raw_tok.trim_matches(|c: char| {
-            c == '(' || c == ')' || c == ':' || c == '.' || c == ',' || c == ';'
-        });
+    let txt = resp.text().await.ok()?;
+    let val: Value = serde_json::from_str(&txt).ok()?;
+    val.get("CODE")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| {
+            f.get("Description")
+                .or_else(|| f.get("DESCRIPTION"))
+                .or_else(|| f.get("description"))
+        })
+        .and_then(|d| d.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
-        let es_rango = tok == "31-33";
-        let es_numero = tok.len() >= 2
-            && tok.len() <= 6
-            && tok.chars().all(|c| c.is_ascii_digit())
-            && es_codigo_31_33(tok)
-            && !["2004", "2009", "2014", "2019", "2024"].contains(&tok);
+fn limpiar_nombre_sector(desc_oficial: &str) -> String {
+    if let Some(idx) = desc_oficial.find("Sector") {
+        return desc_oficial[idx..].trim().to_string();
+    }
+    if let Some(idx) = desc_oficial.find("31-33") {
+        return desc_oficial[idx..].trim().to_string();
+    }
+    desc_oficial.trim().to_string()
+}
 
-        if es_rango || es_numero {
-            let resto_derecha = tokens[idx + 1..].join(" ");
-            let desc = if !resto_derecha.is_empty() {
-                resto_derecha
-                    .trim_start_matches(|c: char| c == '-' || c == ':' || c == ')')
-                    .trim()
-                    .to_string()
-            } else {
-                limpio.replace(tok, "").trim().to_string()
-            };
+/// Descubre automáticamente en BISE 2.0 el par oficial de indicadores absolutos para el sector 31-33:
+/// - Unidades Económicas (buscado dinámicamente en la serie 530000xxxx)
+/// - Personal Ocupado Total (5300000018)
+async fn obtener_par_bise_31_33(
+    client: &reqwest::Client,
+    token: &str,
+) -> ParIndicadoresBise3133 {
+    let cache = CACHE_PAR_31_33.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(par) = guard.as_ref() {
+            return par.clone();
+        }
+    }
 
-            if desc.len() >= 2 {
-                return Some((tok.to_string(), desc));
+    let mut id_personal = ID_PO_31_33_DEFAULT.to_string();
+    let mut id_unidades = String::new();
+    let mut descripcion_sector = "Sector 31-33. Industrias manufactureras".to_string();
+
+    // 1. Verificar descripción oficial del indicador de Personal Ocupado (5300000018)
+    if let Some(desc_po) = consultar_descripcion_cl_indicator(client, ID_PO_31_33_DEFAULT, token).await {
+        descripcion_sector = limpiar_nombre_sector(&desc_po);
+    }
+
+    // 2. Buscar dinámicamente el indicador oficial de Unidades Económicas del Sector 31-33 en BISE
+    for num in 1..=80 {
+        let ind_id = format!("530000{:04}", num);
+        if ind_id == ID_PO_31_33_DEFAULT {
+            continue;
+        }
+
+        if let Some(desc_raw) = consultar_descripcion_cl_indicator(client, &ind_id, token).await {
+            let norm = normalizar_texto(&desc_raw);
+            let es_31_33 = norm.contains("31-33") || norm.contains("manufactureras");
+            if !es_31_33 {
+                continue;
+            }
+
+            let es_relativo = norm.contains("porcentaje")
+                || norm.contains("participacion")
+                || norm.contains("variacion")
+                || norm.contains("promedio")
+                || norm.contains("tasa");
+
+            if !es_relativo && norm.contains("unidades economicas") && id_unidades.is_empty() {
+                id_unidades = ind_id;
+                descripcion_sector = limpiar_nombre_sector(&desc_raw);
+                break;
+            }
+
+            if !es_relativo
+                && norm.contains("personal ocupado")
+                && !norm.contains("remunerado")
+                && !norm.contains("mujeres")
+                && !norm.contains("hombres")
+                && id_personal.is_empty()
+            {
+                id_personal = ind_id;
             }
         }
     }
-    None
-}
 
-fn insertar_ancestros_31_33(
-    mapa: &mut BTreeMap<String, ItemCatalogoScian>,
-    nombres_api: &mut BTreeMap<String, String>,
-    periodo: i32,
-    codigo: String,
-    descripcion: String,
-    indicador_id: String,
-) {
-    let cod_limpio = codigo.trim().to_string();
-    if !es_codigo_31_33(&cod_limpio) {
-        return;
-    }
-
-    let desc_limpia = descripcion.trim().to_string();
-    if !desc_limpia.is_empty() {
-        nombres_api.insert(cod_limpio.clone(), desc_limpia.clone());
-    }
-
-    let cod_normalizado = if cod_limpio == "31" || cod_limpio == "32" || cod_limpio == "33" {
-        "31-33".to_string()
-    } else {
-        cod_limpio.clone()
+    let par = ParIndicadoresBise3133 {
+        id_unidades,
+        id_personal,
+        descripcion_sector,
     };
 
-    if cod_normalizado == "31-33" {
-        mapa.entry("31-33".to_string())
-            .and_modify(|item| {
-                if !desc_limpia.is_empty() {
-                    item.descripcion_scian = desc_limpia.clone();
-                }
-                if !indicador_id.is_empty() {
-                    item.indicador_id = indicador_id.clone();
-                }
-            })
-            .or_insert_with(|| ItemCatalogoScian {
-                periodo,
-                codigo_scian: "31-33".to_string(),
-                codigo_padre: String::new(),
-                descripcion_scian: if desc_limpia.is_empty() {
-                    "31-33".to_string()
-                } else {
-                    desc_limpia.clone()
-                },
-                nivel: 2,
-                indicador_id: indicador_id.clone(),
-            });
-        return;
-    }
-
-    let nombre_raiz = nombres_api
-        .get("31-33")
-        .cloned()
-        .unwrap_or_else(|| desc_limpia.clone());
-
-    mapa.entry("31-33".to_string())
-        .or_insert_with(|| ItemCatalogoScian {
-            periodo,
-            codigo_scian: "31-33".to_string(),
-            codigo_padre: String::new(),
-            descripcion_scian: nombre_raiz.clone(),
-            nivel: 2,
-            indicador_id: indicador_id.clone(),
-        });
-
-    for lon in 3..=cod_normalizado.len() {
-        let sub_cod = cod_normalizado[0..lon].to_string();
-        let (niv, pad) = deducir_jerarquia_scian(&sub_cod);
-        let es_hoja = lon == cod_normalizado.len();
-
-        let nombre_heredado = nombres_api
-            .get(&sub_cod)
-            .or_else(|| nombres_api.get(&pad))
-            .cloned()
-            .unwrap_or_else(|| nombre_raiz.clone());
-
-        let nombre_nodo = if es_hoja && !desc_limpia.is_empty() {
-            desc_limpia.clone()
-        } else {
-            nombre_heredado
-        };
-
-        let entrada = mapa
-            .entry(sub_cod.clone())
-            .or_insert_with(|| ItemCatalogoScian {
-                periodo,
-                codigo_scian: sub_cod.clone(),
-                codigo_padre: pad,
-                descripcion_scian: nombre_nodo.clone(),
-                nivel: niv,
-                indicador_id: indicador_id.clone(),
-            });
-
-        if es_hoja || nombres_api.contains_key(&sub_cod) {
-            entrada.descripcion_scian = nombre_nodo;
-            entrada.indicador_id = indicador_id.clone();
+    if !par.id_unidades.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(par.clone());
         }
     }
+
+    par
 }
 
-/// Descarga el catálogo SCIAN limitado exclusivamente al sector 31-33 y sus subniveles (31x, 32x, 33x)
+fn extraer_observaciones_bise(
+    body: &str,
+    cache_bise: &mut BTreeMap<String, Vec<(i32, f64, bool)>>,
+) -> usize {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return 0;
+    };
+
+    let mut series_cargadas = 0;
+    if let Some(series_arr) = val.get("Series").and_then(|s| s.as_array()) {
+        for serie in series_arr {
+            let ind_id = serie
+                .get("INDICADOR")
+                .or_else(|| serie.get("INDICATOR"))
+                .and_then(|i| {
+                    i.as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| i.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+
+            if ind_id.is_empty() {
+                continue;
+            }
+
+            if let Some(obs_arr) = serie.get("OBSERVATIONS").and_then(|o| o.as_array()) {
+                let mut serie_obs = Vec::new();
+                for obs in obs_arr {
+                    if let Some(anio) = parsear_anio_bise(obs) {
+                        let (valor_num, es_conf) = parsear_valor_bise(obs);
+                        serie_obs.push((anio, valor_num, es_conf));
+                    }
+                }
+                if !serie_obs.is_empty() {
+                    cache_bise.insert(ind_id, serie_obs);
+                    series_cargadas += 1;
+                }
+            }
+        }
+    }
+    series_cargadas
+}
+
+/// Descarga el catálogo SAIC limitado al Sector 31-33 directamente desde BISE 2.0 (sin DENUE)
 pub async fn descargar_catalogo_scian_api_por_periodo(
     db_path: &PathBuf,
     periodo: i32,
@@ -217,154 +269,30 @@ pub async fn descargar_catalogo_scian_api_por_periodo(
     let token = obtener_token_inegi(db_path)?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(25))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
         .map_err(|e| format!("Error creando cliente HTTP: {}", e))?;
 
-    let mut mapa_scian: BTreeMap<String, ItemCatalogoScian> = BTreeMap::new();
-    let mut nombres_api: BTreeMap<String, String> = BTreeMap::new();
+    let par = obtener_par_bise_31_33(&client, &token).await;
 
-    // 1. Consultar clasificadores oficiales (CL_TOPIC) filtrando únicamente 31-33 / 31x / 32x / 33x
-    for banco in ["BIE-BISE", "BISE"] {
-        let url_cl_topic = format!(
-            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_TOPIC/null/es/{}/2.0/{}?type=json",
-            banco, token
-        );
+    let indicador_compuesto = if par.id_unidades.is_empty() {
+        par.id_personal.clone()
+    } else {
+        format!("{},{}", par.id_unidades, par.id_personal)
+    };
 
-        if let Ok(resp) = client.get(&url_cl_topic).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        if let Some(codes) = val.get("CODE").and_then(|c| c.as_array()) {
-                            for item in codes {
-                                let desc = item
-                                    .get("Description")
-                                    .and_then(|d| d.as_str())
-                                    .unwrap_or("");
-                                if let Some((cod, nom)) = extraer_scian_31_33_de_texto(desc) {
-                                    insertar_ancestros_31_33(
-                                        &mut mapa_scian,
-                                        &mut nombres_api,
-                                        periodo,
-                                        cod,
-                                        nom,
-                                        "5300000018".to_string(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Consultar indicadores BISE del sector 31-33 (5300000018 y series relacionadas)
-    for num in 1..=35 {
-        let ind_id = format!("530000{:04}", num);
-        let url_cl = format!(
-            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/CL_INDICATOR/{}/es/BISE/2.0/{}?type=json",
-            ind_id, token
-        );
-
-        if let Ok(resp) = client.get(&url_cl).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        if let Some(desc_oficial) = val
-                            .get("CODE")
-                            .and_then(|c| c.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|f| f.get("Description"))
-                            .and_then(|d| d.as_str())
-                        {
-                            if let Some((cod, nom)) = extraer_scian_31_33_de_texto(desc_oficial) {
-                                insertar_ancestros_31_33(
-                                    &mut mapa_scian,
-                                    &mut nombres_api,
-                                    periodo,
-                                    cod,
-                                    nom,
-                                    ind_id,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Consultar clases desagregadas exclusivamente de los segmentos 31, 32 y 33 en DENUE
-    for sec in ["31", "32", "33"] {
-        let url_hijos = format!(
-            "https://www.inegi.org.mx/app/api/denue/v1/consulta/BuscarAreaAct/{}/00/0/0/0/0/0/0/0/0/1/200/0/{}",
-            sec, token
-        );
-
-        if let Ok(resp) = client.get(&url_hijos).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    let parsed_val: Option<Value> =
-                        serde_json::from_str(&txt).ok().map(|v: Value| {
-                            if let Some(inner_str) = v.as_str() {
-                                serde_json::from_str(inner_str).unwrap_or(v)
-                            } else {
-                                v
-                            }
-                        });
-
-                    if let Some(arr) = parsed_val.and_then(|v| v.as_array().cloned()) {
-                        for reg in arr {
-                            let texto_clase = reg
-                                .get("Clase_actividad")
-                                .or_else(|| reg.get("Actividad"))
-                                .and_then(|c| c.as_str())
-                                .unwrap_or("");
-
-                            if let Some((cod_hijo, desc_hijo)) =
-                                extraer_scian_31_33_de_texto(texto_clase)
-                            {
-                                insertar_ancestros_31_33(
-                                    &mut mapa_scian,
-                                    &mut nombres_api,
-                                    periodo,
-                                    cod_hijo,
-                                    desc_hijo,
-                                    "5300000018".to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Asegurar al menos el nodo raíz 31-33
-    if !mapa_scian.contains_key("31-33") {
-        let desc_31_33 = nombres_api
-            .get("31-33")
-            .cloned()
-            .unwrap_or_else(|| "31-33".to_string());
-        mapa_scian.insert(
-            "31-33".to_string(),
-            ItemCatalogoScian {
-                periodo,
-                codigo_scian: "31-33".to_string(),
-                codigo_padre: String::new(),
-                descripcion_scian: desc_31_33,
-                nivel: 2,
-                indicador_id: "5300000018".to_string(),
-            },
-        );
-    }
-
-    Ok(mapa_scian.into_values().collect())
+    Ok(vec![ItemCatalogoScian {
+        periodo,
+        codigo_scian: "31-33".to_string(),
+        codigo_padre: String::new(),
+        descripcion_scian: par.descripcion_sector,
+        nivel: 2,
+        indicador_id: indicador_compuesto,
+    }])
 }
 
-/// Descarga en LOTE exclusivamente las actividades del sector 31-33 para un destino geográfico
+/// Descarga Unidades Económicas y Personal Ocupado Total del Sector 31-33 directamente desde BISE 2.0
 pub async fn descargar_lote_saic_por_destino(
     db_path: &PathBuf,
     destino: &DestinoGeo,
@@ -374,214 +302,141 @@ pub async fn descargar_lote_saic_por_destino(
     let token = obtener_token_inegi(db_path)?;
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(25))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         .build()
         .map_err(|e| format!("Error inicializando cliente HTTP: {}", e))?;
 
-    let acts_31_33: Vec<&ItemCatalogoScian> = actividades
-        .iter()
-        .filter(|a| es_codigo_31_33(&a.codigo_scian))
-        .collect();
-
-    if acts_31_33.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut salida = Vec::new();
-    let mut conteos_por_scian: BTreeMap<String, (f64, bool)> = BTreeMap::new();
-
-    let area_denue = if destino.cvegeo == "00" {
-        "00".to_string()
-    } else {
-        destino.cvegeo.clone()
-    };
-
-    // 1. Unidades Económicas en lote (DENUE Cuantificar) solo para claves 31-33
-    let claves_limpias: Vec<String> = acts_31_33
-        .iter()
-        .map(|a| {
-            a.codigo_scian
-                .split('-')
-                .next()
-                .unwrap_or(&a.codigo_scian)
-                .to_string()
-        })
-        .collect();
-
-    for chunk_claves in claves_limpias.chunks(25) {
-        let csv_claves = chunk_claves.join(",");
-        let url_lote = format!(
-            "https://www.inegi.org.mx/app/api/denue/v1/consulta/Cuantificar/{}/{}/0/{}",
-            csv_claves, area_denue, token
-        );
-
-        if let Ok(resp) = client.get(&url_lote).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    let parsed_val: Option<Value> = serde_json::from_str(&txt).ok().map(|v: Value| {
-                        if let Some(inner_str) = v.as_str() {
-                            serde_json::from_str(inner_str).unwrap_or(v)
-                        } else {
-                            v
-                        }
-                    });
-
-                    if let Some(arr) = parsed_val.and_then(|v| v.as_array().cloned()) {
-                        for item in arr {
-                            let ae = item
-                                .get("AE")
-                                .or_else(|| item.get("Actividad"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .trim();
-
-                            if !ae.is_empty() && es_codigo_31_33(ae) {
-                                let raw_tot = item
-                                    .get("Total")
-                                    .and_then(|t| {
-                                        t.as_str()
-                                            .map(|s| s.to_string())
-                                            .or_else(|| t.as_f64().map(|n| n.to_string()))
-                                    })
-                                    .unwrap_or_default();
-                                let limpio = raw_tot.trim().replace(',', "");
-                                let es_reservado = limpio == "*"
-                                    || limpio.eq_ignore_ascii_case("C")
-                                    || limpio.eq_ignore_ascii_case("N/D");
-                                let num = limpio.parse::<f64>().unwrap_or(0.0);
-
-                                let entry = conteos_por_scian
-                                    .entry(ae.to_string())
-                                    .or_insert((0.0, false));
-                                entry.0 += num;
-                                if es_reservado {
-                                    entry.1 = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Consulta en BISE 2.0 agrupada por indicador único (normalizando 00 -> 0)
-    let mut cache_bise: BTreeMap<String, Vec<(i32, f64, bool)>> = BTreeMap::new();
-    let mut indicadores_unicos: Vec<String> = acts_31_33
-        .iter()
-        .map(|a| {
-            if a.indicador_id.trim().is_empty() {
-                "5300000018".to_string()
-            } else {
-                a.indicador_id.trim().to_string()
-            }
-        })
-        .collect();
-    indicadores_unicos.sort();
-    indicadores_unicos.dedup();
-
+    let par = obtener_par_bise_31_33(&client, &token).await;
     let geo_bise = normalizar_geo_bise(&destino.cvegeo);
 
-    for chunk_ids in indicadores_unicos.chunks(20) {
-        let ids_csv = chunk_ids.join(",");
-        let mut resuelto = false;
+    let mut ids_requeridos = Vec::new();
+    if !par.id_unidades.is_empty() {
+        ids_requeridos.push(par.id_unidades.clone());
+    }
+    if !par.id_personal.is_empty() {
+        ids_requeridos.push(par.id_personal.clone());
+    }
 
+    let mut cache_bise: BTreeMap<String, Vec<(i32, f64, bool)>> = BTreeMap::new();
+
+    // 1. Intento agrupado en una sola petición (primero serie histórica /false/, luego último corte /true/)
+    if !ids_requeridos.is_empty() {
+        let ids_csv = ids_requeridos.join(",");
         for solo_reciente in ["false", "true"] {
-            let url_bise = format!(
+            let url_lote = format!(
                 "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/{}/BISE/2.0/{}?type=json",
                 ids_csv, geo_bise, solo_reciente, token
             );
 
             let resp = client
-                .get(&url_bise)
+                .get(&url_lote)
                 .send()
                 .await
-                .map_err(|e| format!("Error de red en {}: {}", geo_bise, e))?;
+                .map_err(|e| format!("Error de conexión BISE en {}: {}", geo_bise, e))?;
 
             if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
                 return Err("Token BISE inválido o no autorizado (HTTP 401/403).".into());
             }
-
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        if let Some(series_arr) = val.get("Series").and_then(|s| s.as_array()) {
-                            for serie in series_arr {
-                                let ind_id = serie
-                                    .get("INDICADOR")
-                                    .or_else(|| serie.get("INDICATOR"))
-                                    .and_then(|i| i.as_str())
-                                    .unwrap_or("")
-                                    .trim()
-                                    .to_string();
-
-                                if ind_id.is_empty() {
-                                    continue;
-                                }
-
-                                if let Some(obs_arr) =
-                                    serie.get("OBSERVATIONS").and_then(|o| o.as_array())
-                                {
-                                    let mut serie_obs = Vec::new();
-                                    for obs in obs_arr {
-                                        let tp = obs
-                                            .get("TIME_PERIOD")
-                                            .and_then(|p| p.as_str())
-                                            .unwrap_or("");
-                                        let anio_str = tp.trim().split('/').next().unwrap_or("");
-                                        if let Ok(anio) = anio_str.parse::<i32>() {
-                                            let (valor_num, es_conf) = parsear_valor_bise(obs);
-                                            serie_obs.push((anio, valor_num, es_conf));
-                                        }
-                                    }
-                                    if !serie_obs.is_empty() {
-                                        cache_bise.insert(ind_id, serie_obs);
-                                        resuelto = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if resp.status().is_server_error() {
+                return Err(format!(
+                    "Error del servidor INEGI (HTTP {}) en {}",
+                    resp.status(),
+                    geo_bise
+                ));
             }
 
-            if resuelto {
-                break;
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    extraer_observaciones_bise(&body, &mut cache_bise);
+                    if ids_requeridos.iter().all(|id| cache_bise.contains_key(id)) {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    // 3. Combinar Unidades Económicas + Personal Ocupado en paralelo para las claves 31-33
-    for act in acts_31_33 {
-        let clave_busq = act
-            .codigo_scian
-            .split('-')
-            .next()
-            .unwrap_or(&act.codigo_scian);
-        let ind_key = if act.indicador_id.trim().is_empty() {
-            "5300000018"
+    // 2. Respaldo individual por indicador si alguno faltó (ej. HTTP 406 en lote municipal)
+    for ind_id in &ids_requeridos {
+        if cache_bise.contains_key(ind_id) {
+            continue;
+        }
+        for solo_reciente in ["false", "true"] {
+            let url_ind = format!(
+                "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/{}/BISE/2.0/{}?type=json",
+                ind_id, geo_bise, solo_reciente, token
+            );
+
+            if let Ok(resp) = client.get(&url_ind).send().await {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.text().await {
+                        if extraer_observaciones_bise(&body, &mut cache_bise) > 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Construir registros combinados de Unidades Económicas + Personal Ocupado para 31-33
+    let acts_objetivo: Vec<ItemCatalogoScian> = {
+        let filtradas: Vec<ItemCatalogoScian> = actividades
+            .iter()
+            .filter(|a| es_codigo_31_33(&a.codigo_scian))
+            .cloned()
+            .collect();
+        if filtradas.is_empty() {
+            vec![ItemCatalogoScian {
+                periodo: *periodos_filtro.last().unwrap_or(&2024),
+                codigo_scian: "31-33".to_string(),
+                codigo_padre: String::new(),
+                descripcion_scian: par.descripcion_sector.clone(),
+                nivel: 2,
+                indicador_id: ids_requeridos.join(","),
+            }]
         } else {
-            act.indicador_id.trim()
+            filtradas
+        }
+    };
+
+    let indicador_guardado = ids_requeridos.join(",");
+    let mut salida = Vec::new();
+
+    for act in &acts_objetivo {
+        let desc_final = if act.descripcion_scian.trim().is_empty()
+            || act.descripcion_scian.trim() == "31-33"
+        {
+            par.descripcion_sector.clone()
+        } else {
+            act.descripcion_scian.clone()
         };
 
         for &per in periodos_filtro {
-            let (ue_val, ue_conf) = conteos_por_scian
-                .get(&act.codigo_scian)
-                .or_else(|| conteos_por_scian.get(clave_busq))
-                .copied()
-                .unwrap_or((0.0, false));
-
-            let (po_val, po_conf) = if let Some(serie_bise) = cache_bise.get(ind_key) {
-                serie_bise
-                    .iter()
-                    .find(|(a, _, _)| *a == per || *a + 1 == per)
-                    .or_else(|| serie_bise.first())
-                    .map(|&(_, v, c)| (v, c))
+            let (ue_val, ue_conf) = if !par.id_unidades.is_empty() {
+                cache_bise
+                    .get(&par.id_unidades)
+                    .and_then(|serie| {
+                        serie
+                            .iter()
+                            .find(|(a, _, _)| *a == per || *a + 1 == per)
+                            .map(|&(_, v, c)| (v, c))
+                    })
                     .unwrap_or((0.0, false))
             } else {
                 (0.0, false)
             };
+
+            let (po_val, po_conf) = cache_bise
+                .get(&par.id_personal)
+                .and_then(|serie| {
+                    serie
+                        .iter()
+                        .find(|(a, _, _)| *a == per || *a + 1 == per)
+                        .map(|&(_, v, c)| (v, c))
+                })
+                .unwrap_or((0.0, false));
 
             let unidades_economicas = if ue_conf { 0.0 } else { ue_val };
             let personal_ocupado = if po_conf { 0.0 } else { po_val };
@@ -591,26 +446,19 @@ pub async fn descargar_lote_saic_por_destino(
                 unidades_economicas
             };
 
-            let es_confidencial = ue_conf
-                || po_conf
-                || (unidades_economicas == 0.0
-                    && personal_ocupado == 0.0
-                    && act.nivel >= 6
-                    && destino.cve_mun != "000");
-
             salida.push(RegistroSAIC {
                 cvegeo: destino.cvegeo.clone(),
                 cve_ent: destino.cve_ent.clone(),
                 cve_mun: destino.cve_mun.clone(),
                 nomgeo: destino.nomgeo.clone(),
-                indicador_id: ind_key.to_string(),
+                indicador_id: indicador_guardado.clone(),
                 codigo_scian: act.codigo_scian.clone(),
-                descripcion_scian: act.descripcion_scian.clone(),
+                descripcion_scian: desc_final.clone(),
                 periodo: per,
                 valor: valor_principal,
                 unidades_economicas,
                 personal_ocupado,
-                es_confidencial,
+                es_confidencial: ue_conf || po_conf,
             });
         }
     }

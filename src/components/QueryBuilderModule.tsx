@@ -70,11 +70,10 @@ export default function QueryBuilderModule({
   const [busquedaCpv, setBusquedaCpv] = useState<string>("");
   const [filasCpv, setFilasCpv] = useState<RegistroCPV[]>([]);
 
-  // === FILTROS SAIC (EXCLUSIVAMENTE 31-33) ===
-  const [periodoSaicActivo, setPeriodoSaicActivo] = useState<number>(2024);
+  // === FILTROS SAIC (BISE 2.0 — 31-33) ===
+  const [periodoSaicActivo, setPeriodoSaicActivo] = useState<number>(0);
   const [catalogoScian, setCatalogoScian] = useState<ItemCatalogoScian[]>([]);
   const [clavesScianSel, setClavesScianSel] = useState<string[]>([]);
-  const [nivelScianFiltro, setNivelScianFiltro] = useState<number>(0);
   const [soloConValor, setSoloConValor] = useState<boolean>(false);
   const [busquedaSaic, setBusquedaSaic] = useState<string>("");
   const [filasSaic, setFilasSaic] = useState<RegistroSAIC[]>([]);
@@ -86,11 +85,10 @@ export default function QueryBuilderModule({
     [destinosActivos]
   );
 
-  // Cargar catálogo SCIAN del periodo activo en SQLite (filtrado a 31-33)
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
     invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
-      periodo: periodoSaicActivo,
+      periodo: periodoSaicActivo === 0 ? 2024 : periodoSaicActivo,
     })
       .then((items) =>
         setCatalogoScian(items.filter((it) => perteneceA3133(it.codigo_scian)))
@@ -98,7 +96,6 @@ export default function QueryBuilderModule({
       .catch(console.error);
   }, [fuenteActiva, periodoSaicActivo, versionDatos]);
 
-  // Actualización dinámica de la tabla CPV
   useEffect(() => {
     if (fuenteActiva !== "CPV") return;
     setCargando(true);
@@ -120,7 +117,6 @@ export default function QueryBuilderModule({
     versionDatos,
   ]);
 
-  // Actualización dinámica de la tabla SAIC (31-33)
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
     setCargando(true);
@@ -129,7 +125,7 @@ export default function QueryBuilderModule({
       cvegeosFiltro: cvegeosActivos,
       periodo: periodoSaicActivo,
       codigosScianFiltro: clavesScianSel,
-      nivelScian: nivelScianFiltro,
+      nivelScian: 0,
     })
       .then((res) =>
         setFilasSaic(res.filter((r) => perteneceA3133(r.codigo_scian)))
@@ -142,7 +138,6 @@ export default function QueryBuilderModule({
     cvegeosActivos,
     periodoSaicActivo,
     clavesScianSel,
-    nivelScianFiltro,
     versionDatos,
   ]);
 
@@ -210,7 +205,8 @@ export default function QueryBuilderModule({
         csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.indicador_id}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
       }
     } else {
-      filename = `saic_31_33_${cveEntActiva}_${periodoSaicActivo}.csv`;
+      const sufPeriodo = periodoSaicActivo === 0 ? "todos" : periodoSaicActivo;
+      filename = `saic_31_33_${cveEntActiva}_${sufPeriodo}.csv`;
       csv =
         "CVEGEO,Municipio_Locacion,Codigo_SCIAN,Actividad_Economica,Periodo,Unidades_Economicas,Personal_Ocupado,Estatus\n";
       for (const r of saicFiltradasTexto) {
@@ -227,7 +223,7 @@ export default function QueryBuilderModule({
   }
 
   // ===========================================================================
-  // VISTA 1: CONSULTA DINÁMICA CPV (POBLACIÓN Y VIVIENDA)
+  // VISTA 1: CONSULTA DINÁMICA CPV
   // ===========================================================================
   if (fuenteActiva === "CPV") {
     return (
@@ -333,7 +329,8 @@ export default function QueryBuilderModule({
                 registros)
               </h3>
               <p className="text-[11px] text-slate-400">
-                Actualización dinámica según entidad, municipios, años e indicadores marcados.
+                Actualización dinámica según entidad, municipios, años e
+                indicadores marcados.
               </p>
             </div>
 
@@ -389,7 +386,8 @@ export default function QueryBuilderModule({
                       colSpan={5}
                       className="p-10 text-center text-slate-500 font-mono"
                     >
-                      No hay registros descargados en cpv_demografia para el estado y filtros seleccionados.
+                      No hay registros descargados en cpv_demografia para el
+                      estado y filtros seleccionados.
                     </td>
                   </tr>
                 ) : (
@@ -426,7 +424,7 @@ export default function QueryBuilderModule({
   }
 
   // ===========================================================================
-  // VISTA 2: CONSULTA DINÁMICA SAIC (EXCLUSIVAMENTE INDUSTRIA 31-33)
+  // VISTA 2: CONSULTA DINÁMICA SAIC (BISE 2.0 — INDUSTRIA 31-33)
   // ===========================================================================
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -436,15 +434,22 @@ export default function QueryBuilderModule({
             1. Periodo Censal SAIC (31-33)
           </h3>
           <div className="grid grid-cols-2 gap-1.5">
+            <button
+              onClick={() => setPeriodoSaicActivo(0)}
+              className={`col-span-2 p-2 rounded-lg border text-xs font-mono transition ${
+                periodoSaicActivo === 0
+                  ? "bg-emerald-600/20 border-emerald-500 text-white font-bold"
+                  : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
+              }`}
+            >
+              Todos los periodos
+            </button>
             {PERIODOS_SAIC.map((anio) => {
               const act = periodoSaicActivo === anio;
               return (
                 <button
                   key={anio}
-                  onClick={() => {
-                    setPeriodoSaicActivo(anio);
-                    setClavesScianSel([]);
-                  }}
+                  onClick={() => setPeriodoSaicActivo(anio)}
                   className={`p-2 rounded-lg border text-xs font-mono transition ${
                     act
                       ? "bg-emerald-600/20 border-emerald-500 text-white font-bold"
@@ -461,40 +466,25 @@ export default function QueryBuilderModule({
         <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              2. Subclaves 31-33
+              2. Sector Activo (BISE 2.0)
             </h3>
             {clavesScianSel.length > 0 && (
               <button
                 onClick={() => setClavesScianSel([])}
                 className="text-[11px] font-mono text-emerald-400 hover:underline"
               >
-                Ver todas ({clavesScianSel.length} sel.)
+                Ver todas
               </button>
             )}
           </div>
 
-          <div className="flex gap-1">
-            {[0, 2, 3, 4, 5, 6].map((n) => (
-              <button
-                key={n}
-                onClick={() => setNivelScianFiltro(n)}
-                className={`flex-1 py-1 rounded text-[10px] font-mono border ${
-                  nivelScianFiltro === n
-                    ? "bg-emerald-600 text-white border-emerald-500"
-                    : "bg-[#0B0F17] text-slate-400 border-slate-800"
-                }`}
-              >
-                {n === 0 ? "Todos" : `${n}d`}
-              </button>
-            ))}
-          </div>
-
-          <div className="max-h-64 overflow-y-auto space-y-1 pr-1 bg-[#0B0F17] p-2 rounded border border-slate-800">
-            {catalogoScian
-              .filter(
-                (it) => nivelScianFiltro === 0 || it.nivel === nivelScianFiltro
-              )
-              .map((it) => {
+          <div className="space-y-1 bg-[#0B0F17] p-2 rounded border border-slate-800">
+            {catalogoScian.length === 0 ? (
+              <div className="px-2 py-2 text-xs text-slate-400 font-mono">
+                31-33 — Industrias manufactureras
+              </div>
+            ) : (
+              catalogoScian.map((it) => {
                 const sel = clavesScianSel.includes(it.codigo_scian);
                 return (
                   <label
@@ -502,7 +492,7 @@ export default function QueryBuilderModule({
                     className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs cursor-pointer border ${
                       sel
                         ? "bg-emerald-950/30 border-emerald-500/40 text-white"
-                        : "border-transparent text-slate-400 hover:bg-slate-900"
+                        : "border-transparent text-slate-300 hover:bg-slate-900"
                     }`}
                   >
                     <input
@@ -518,7 +508,8 @@ export default function QueryBuilderModule({
                     </span>
                   </label>
                 );
-              })}
+              })
+            )}
           </div>
         </div>
       </div>
@@ -531,7 +522,11 @@ export default function QueryBuilderModule({
               registros)
             </h3>
             <p className="text-[11px] text-slate-400">
-              Unidades Económicas y Personal Ocupado del sector 31-33 para el periodo {periodoSaicActivo}.
+              Unidades Económicas y Personal Ocupado Total (BISE 2.0) —{" "}
+              {periodoSaicActivo === 0
+                ? "Todos los periodos"
+                : `CE ${periodoSaicActivo}`}
+              .
             </p>
           </div>
 
@@ -549,8 +544,8 @@ export default function QueryBuilderModule({
               type="text"
               value={busquedaSaic}
               onChange={(e) => setBusquedaSaic(e.target.value)}
-              placeholder="Buscar municipio o clave 31-33..."
-              className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-52"
+              placeholder="Buscar municipio..."
+              className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-48"
             />
 
             <button
@@ -606,7 +601,8 @@ export default function QueryBuilderModule({
                     colSpan={8}
                     className="p-10 text-center text-slate-500 font-mono"
                   >
-                    No hay registros descargados de la clave 31-33 para el periodo {periodoSaicActivo} y filtros seleccionados.
+                    No hay registros descargados de la clave 31-33 para los
+                    filtros seleccionados.
                   </td>
                 </tr>
               ) : (
@@ -639,7 +635,8 @@ export default function QueryBuilderModule({
                         <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           Art. 38
                         </span>
-                      ) : r.unidades_economicas > 0 || r.personal_ocupado > 0 ? (
+                      ) : r.unidades_economicas > 0 ||
+                        r.personal_ocupado > 0 ? (
                         <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">
                           Público
                         </span>

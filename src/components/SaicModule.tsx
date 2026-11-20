@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { DestinoGeo, ItemCatalogoScian } from "../types";
 import { CheckCircleIcon, DownloadIcon, RefreshIcon } from "./Icons";
@@ -11,70 +11,48 @@ interface Props {
 
 const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
 
-function perteneceA3133(codigo: string): boolean {
-  const c = codigo.trim();
-  return (
-    c === "31-33" ||
-    c.startsWith("31") ||
-    c.startsWith("32") ||
-    c.startsWith("33")
-  );
-}
-
 export default function SaicModule({
   destinos,
   setLlavesSaic,
   onAbrirHud,
 }: Props) {
-  const [periodo, setPeriodo] = useState<number>(2024);
   const [periodosSeleccionados, setPeriodosSeleccionados] = useState<number[]>([
     2019, 2024,
   ]);
-  const [catalogo, setCatalogo] = useState<ItemCatalogoScian[]>([]);
-  const [seleccionados, setSeleccionados] = useState<string[]>(["31-33"]);
-  const [nivelFiltro, setNivelFiltro] = useState<number>(0);
-  const [busqueda, setBusqueda] = useState<string>("");
+  const [itemSector, setItemSector] = useState<ItemCatalogoScian>({
+    periodo: 2024,
+    codigo_scian: "31-33",
+    codigo_padre: "",
+    descripcion_scian: "Sector 31-33. Industrias manufactureras",
+    nivel: 2,
+    indicador_id: "5300000018",
+  });
   const [sincronizando, setSincronizando] = useState<boolean>(false);
   const [enviando, setEnviando] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
   useEffect(() => {
-    cargarCatalogoLocal(periodo);
-  }, [periodo]);
+    invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
+      periodo: 2024,
+    })
+      .then((items) => {
+        const nodo = items.find((i) => i.codigo_scian === "31-33");
+        if (nodo) setItemSector(nodo);
+      })
+      .catch(console.error);
+  }, []);
 
-  async function cargarCatalogoLocal(anio: number) {
-    try {
-      const items = await invoke<ItemCatalogoScian[]>(
-        "obtener_catalogo_scian_local",
-        { periodo: anio }
-      );
-      const filtrados3133 = items.filter((it) =>
-        perteneceA3133(it.codigo_scian)
-      );
-      setCatalogo(filtrados3133);
-      if (filtrados3133.length > 0 && seleccionados.length === 0) {
-        setSeleccionados(["31-33"]);
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  }
-
-  async function handleSincronizar3133() {
+  async function handleSincronizarBise() {
     setErrorMsg("");
     setSincronizando(true);
     try {
+      const periodoBase = periodosSeleccionados[0] ?? 2024;
       const items = await invoke<ItemCatalogoScian[]>(
         "sincronizar_catalogo_scian_periodo",
-        { periodo }
+        { periodo: periodoBase }
       );
-      const filtrados3133 = items.filter((it) =>
-        perteneceA3133(it.codigo_scian)
-      );
-      setCatalogo(filtrados3133);
-      if (!seleccionados.includes("31-33")) {
-        setSeleccionados(["31-33"]);
-      }
+      const nodo = items.find((i) => i.codigo_scian === "31-33");
+      if (nodo) setItemSector(nodo);
       onAbrirHud();
     } catch (e) {
       setErrorMsg(String(e));
@@ -88,54 +66,6 @@ export default function SaicModule({
       prev.includes(anio) ? prev.filter((a) => a !== anio) : [...prev, anio]
     );
   }
-
-  function toggleCodigo(codigo: string) {
-    setSeleccionados((prev) =>
-      prev.includes(codigo)
-        ? prev.filter((c) => c !== codigo)
-        : [...prev, codigo]
-    );
-  }
-
-  const listaVisible = useMemo(() => {
-    const q = busqueda.trim().toLowerCase();
-    return catalogo.filter((it) => {
-      if (nivelFiltro > 0 && it.nivel !== nivelFiltro) return false;
-      if (!q) return true;
-      return (
-        it.codigo_scian.toLowerCase().includes(q) ||
-        it.descripcion_scian.toLowerCase().includes(q)
-      );
-    });
-  }, [catalogo, nivelFiltro, busqueda]);
-
-  const actividadesPayload: ItemCatalogoScian[] = useMemo(() => {
-    if (seleccionados.length === 0) {
-      return [
-        {
-          periodo,
-          codigo_scian: "31-33",
-          codigo_padre: "",
-          descripcion_scian: "31-33",
-          nivel: 2,
-          indicador_id: "5300000018",
-        },
-      ];
-    }
-    return seleccionados.map((cod) => {
-      const encontrado = catalogo.find((c) => c.codigo_scian === cod);
-      return (
-        encontrado || {
-          periodo,
-          codigo_scian: cod,
-          codigo_padre: "31-33",
-          descripcion_scian: cod,
-          nivel: cod === "31-33" ? 2 : cod.length,
-          indicador_id: "5300000018",
-        }
-      );
-    });
-  }, [seleccionados, catalogo, periodo]);
 
   async function handleDescargarSaic() {
     setErrorMsg("");
@@ -153,7 +83,7 @@ export default function SaicModule({
       await invoke("encolar_descarga_saic", {
         solicitud: {
           destinos,
-          actividades: actividadesPayload,
+          actividades: [itemSector],
           periodos_filtro: periodosSeleccionados,
         },
       });
@@ -165,24 +95,23 @@ export default function SaicModule({
     }
   }
 
-  function estaDescargadoEnPrimero(cod: string): boolean {
-    if (destinos.length === 0 || periodosSeleccionados.length === 0)
-      return false;
-    const cve = destinos[0].cvegeo;
-    return periodosSeleccionados.some((p) =>
-      setLlavesSaic.has(`${cve}|${cod}|${p}`)
+  const yaDescargado =
+    destinos.length > 0 &&
+    periodosSeleccionados.some((p) =>
+      setLlavesSaic.has(`${destinos[0].cvegeo}|31-33|${p}`)
     );
-  }
 
   return (
     <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
         <div>
           <h2 className="text-sm font-bold text-white">
-            SAIC — Clave de Industria <span className="text-emerald-400 font-mono">31-33</span>
+            SAIC (BISE 2.0) — Clave{" "}
+            <span className="text-emerald-400 font-mono">31-33</span>
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Descarga directa de Unidades Económicas y Personal Ocupado para{" "}
+            Descarga directa desde BISE 2.0 de Unidades Económicas y Personal
+            Ocupado Total para{" "}
             <strong className="text-emerald-400 font-mono">
               {destinos.length}
             </strong>{" "}
@@ -192,13 +121,13 @@ export default function SaicModule({
 
         <div className="flex items-center gap-2">
           <button
-            onClick={handleSincronizar3133}
+            onClick={handleSincronizarBise}
             disabled={sincronizando}
             className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5"
           >
             <RefreshIcon className="w-3.5 h-3.5 text-emerald-400" />
             <span>
-              {sincronizando ? "Sincronizando..." : "Sincronizar Catálogo 31-33"}
+              {sincronizando ? "Verificando BISE..." : "Verificar IDs BISE"}
             </span>
           </button>
 
@@ -220,18 +149,32 @@ export default function SaicModule({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Periodos */}
-        <div className="lg:col-span-4 space-y-3">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-            1. Periodos a Descargar
-          </h3>
+        <div className="lg:col-span-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              1. Periodos Censales SAIC
+            </h3>
+            <button
+              onClick={() =>
+                setPeriodosSeleccionados(
+                  periodosSeleccionados.length === PERIODOS_SAIC.length
+                    ? []
+                    : PERIODOS_SAIC
+                )
+              }
+              className="text-[11px] font-mono text-emerald-400 hover:underline"
+            >
+              {periodosSeleccionados.length === PERIODOS_SAIC.length
+                ? "Desmarcar"
+                : "Todos"}
+            </button>
+          </div>
           <div className="grid grid-cols-2 gap-2">
             {PERIODOS_SAIC.map((anio) => {
               const sel = periodosSeleccionados.includes(anio);
               return (
                 <label
                   key={anio}
-                  onClick={() => setPeriodo(anio)}
                   className={`flex items-center gap-2 p-2.5 rounded-lg border text-xs font-mono cursor-pointer transition ${
                     sel
                       ? "bg-emerald-950/30 border-emerald-500/50 text-white font-bold"
@@ -248,82 +191,54 @@ export default function SaicModule({
               );
             })}
           </div>
-
-          <div className="p-3 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs space-y-1">
-            <div className="text-slate-400 font-mono text-[11px]">
-              Claves 31-33 seleccionadas:
-            </div>
-            <div className="text-emerald-400 font-mono font-bold">
-              {actividadesPayload.map((a) => a.codigo_scian).join(", ")}
-            </div>
-          </div>
         </div>
 
-        {/* Subclaves dentro de 31-33 */}
-        <div className="lg:col-span-8 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-              2. Claves dentro de 31-33 ({listaVisible.length})
-            </h3>
-            <div className="flex items-center gap-1">
-              {[0, 2, 3, 4, 5, 6].map((n) => (
-                <button
-                  key={n}
-                  onClick={() => setNivelFiltro(n)}
-                  className={`px-2 py-1 rounded text-[10px] font-mono border ${
-                    nivelFiltro === n
-                      ? "bg-emerald-600 text-white border-emerald-500"
-                      : "bg-[#0B0F17] text-slate-400 border-slate-800"
-                  }`}
-                >
-                  {n === 0 ? "Todos" : `${n}d`}
-                </button>
-              ))}
+        <div className="lg:col-span-7 space-y-3">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+            2. Indicador Activo en BISE 2.0
+          </h3>
+
+          <div className="p-4 rounded-lg bg-[#0B0F17] border border-emerald-500/30 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 font-mono text-xs font-bold text-cyan-300">
+                  {itemSector.codigo_scian}
+                </span>
+                <span className="text-sm font-semibold text-white">
+                  {itemSector.descripcion_scian}
+                </span>
+              </div>
+
+              {yaDescargado && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-mono text-emerald-400 shrink-0">
+                  <CheckCircleIcon className="w-4 h-4" />
+                  <span>En BD</span>
+                </span>
+              )}
             </div>
-          </div>
 
-          <input
-            type="text"
-            value={busqueda}
-            onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Filtrar clave 311, 3116, 325, 336..."
-            className="w-full bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
-          />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs">
+              <div className="p-2.5 rounded bg-[#111726] border border-slate-800">
+                <div className="text-[10px] font-mono uppercase text-slate-400">
+                  Variable 1
+                </div>
+                <div className="text-emerald-300 font-medium mt-0.5">
+                  Unidades Económicas (BISE 2.0)
+                </div>
+              </div>
+              <div className="p-2.5 rounded bg-[#111726] border border-slate-800">
+                <div className="text-[10px] font-mono uppercase text-slate-400">
+                  Variable 2
+                </div>
+                <div className="text-white font-medium mt-0.5">
+                  Personal Ocupado Total (BISE 2.0)
+                </div>
+              </div>
+            </div>
 
-          <div className="max-h-64 overflow-y-auto space-y-1.5 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
-            {listaVisible.map((it) => {
-              const sel = seleccionados.includes(it.codigo_scian);
-              const yaEnBd = estaDescargadoEnPrimero(it.codigo_scian);
-              return (
-                <label
-                  key={it.codigo_scian}
-                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded text-xs cursor-pointer border ${
-                    sel
-                      ? "bg-emerald-950/30 border-emerald-500/40 text-white"
-                      : "border-transparent text-slate-300 hover:bg-slate-900"
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={sel}
-                      onChange={() => toggleCodigo(it.codigo_scian)}
-                    />
-                    <span className="font-mono font-bold text-cyan-400 shrink-0">
-                      {it.codigo_scian}
-                    </span>
-                    <span className="truncate">{it.descripcion_scian}</span>
-                  </div>
-
-                  {yaEnBd && (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-400 shrink-0">
-                      <CheckCircleIcon className="w-3.5 h-3.5" />
-                      <span>En BD</span>
-                    </span>
-                  )}
-                </label>
-              );
-            })}
+            <div className="text-[11px] font-mono text-slate-500">
+              IDs BISE detectados: {itemSector.indicador_id}
+            </div>
           </div>
         </div>
       </div>
