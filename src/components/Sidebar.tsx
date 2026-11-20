@@ -15,16 +15,21 @@ export default function Sidebar({
     {
       id: "DESCARGAR",
       titulo: "1. Descargar Datos",
-      sub: "API INEGI • CPV & SAIC",
+      sub: "INEGI • CPV & SAIC",
     },
     {
       id: "CONSULTA",
       titulo: "2. Construir Consulta",
-      sub: "Simples y Modelos LQ/CAGR",
+      sub: "Tablas Locales CPV & SAIC",
+    },
+    {
+      id: "ANALISIS",
+      titulo: "3. Análisis Regional",
+      sub: "CAGR • Población & SCIAN",
     },
     {
       id: "CONFIGURACION",
-      titulo: "3. Configuración",
+      titulo: "4. Configuración",
       sub: "Token BISE y Limpieza BD",
     },
   ];
