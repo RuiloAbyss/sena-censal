@@ -8,6 +8,7 @@ import {
   MunicipioGeo,
   VistaMenu,
 } from "./types";
+import AnalisisModule from "./components/AnalisisModule";
 import Sidebar from "./components/Sidebar";
 import QueueHUD from "./components/QueueHud";
 import CpvModule from "./components/CpvModule";
@@ -423,7 +424,9 @@ export default function App() {
             />
           ) : vistaActiva === "CONFIGURACION" ? (
             <ConfigModule />
-          ) : null}
+          ) : (
+            <AnalisisModule versionDatos={versionDatos} />
+          )}
         </main>
       </div>
 

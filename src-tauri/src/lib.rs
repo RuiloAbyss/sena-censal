@@ -1,9 +1,11 @@
+pub mod analisis;
 pub mod config;
 pub mod cpv;
 pub mod db;
 pub mod geo;
 pub mod saic;
 
+use analisis::{OpcionesAnalisis, ResultadoAnalisisCAGR, SolicitudAnalisisCAGR};
 use cpv::SolicitudDescargaCPV;
 use db::{
     EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
@@ -551,6 +553,19 @@ async fn encolar_descarga_saic(
 }
 
 #[tauri::command]
+fn obtener_opciones_analisis(state: State<'_, AppState>) -> Result<OpcionesAnalisis, String> {
+    analisis::obtener_opciones_analisis_db(&state.db_path)
+}
+
+#[tauri::command]
+fn ejecutar_analisis_cagr(
+    solicitud: SolicitudAnalisisCAGR,
+    state: State<'_, AppState>,
+) -> Result<ResultadoAnalisisCAGR, String> {
+    analisis::ejecutar_analisis_cagr_db(&state.db_path, solicitud)
+}
+
+#[tauri::command]
 fn ejecutar_consulta_analitica(
     parametros: ParametrosConsultaAnalitica,
     state: State<'_, AppState>,
@@ -768,6 +783,8 @@ pub fn run() {
             sincronizar_catalogo_geo_inegi,
             encolar_descarga_cpv,
             encolar_descarga_saic,
+            obtener_opciones_analisis,
+            ejecutar_analisis_cagr,
             ejecutar_consulta_analitica,
             consultar_cpv_dinamico,
             consultar_saic_dinamico,
