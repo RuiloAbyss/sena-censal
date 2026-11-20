@@ -70,10 +70,11 @@ export default function QueryBuilderModule({
   const [busquedaCpv, setBusquedaCpv] = useState<string>("");
   const [filasCpv, setFilasCpv] = useState<RegistroCPV[]>([]);
 
-  // === FILTROS SAIC (BISE 2.0 — 31-33) ===
+  // === FILTROS SAIC (DATOS ABIERTOS 31-33) ===
   const [periodoSaicActivo, setPeriodoSaicActivo] = useState<number>(0);
   const [catalogoScian, setCatalogoScian] = useState<ItemCatalogoScian[]>([]);
   const [clavesScianSel, setClavesScianSel] = useState<string[]>([]);
+  const [nivelScianFiltro, setNivelScianFiltro] = useState<number>(0);
   const [soloConValor, setSoloConValor] = useState<boolean>(false);
   const [busquedaSaic, setBusquedaSaic] = useState<string>("");
   const [filasSaic, setFilasSaic] = useState<RegistroSAIC[]>([]);
@@ -87,8 +88,9 @@ export default function QueryBuilderModule({
 
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
+    const perCat = periodoSaicActivo === 0 ? 2019 : periodoSaicActivo;
     invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
-      periodo: periodoSaicActivo === 0 ? 2024 : periodoSaicActivo,
+      periodo: perCat,
     })
       .then((items) =>
         setCatalogoScian(items.filter((it) => perteneceA3133(it.codigo_scian)))
@@ -125,7 +127,7 @@ export default function QueryBuilderModule({
       cvegeosFiltro: cvegeosActivos,
       periodo: periodoSaicActivo,
       codigosScianFiltro: clavesScianSel,
-      nivelScian: 0,
+      nivelScian: nivelScianFiltro,
     })
       .then((res) =>
         setFilasSaic(res.filter((r) => perteneceA3133(r.codigo_scian)))
@@ -138,6 +140,7 @@ export default function QueryBuilderModule({
     cvegeosActivos,
     periodoSaicActivo,
     clavesScianSel,
+    nivelScianFiltro,
     versionDatos,
   ]);
 
@@ -424,7 +427,7 @@ export default function QueryBuilderModule({
   }
 
   // ===========================================================================
-  // VISTA 2: CONSULTA DINÁMICA SAIC (BISE 2.0 — INDUSTRIA 31-33)
+  // VISTA 2: CONSULTA DINÁMICA SAIC (DATOS ABIERTOS 31-33 COMPLETO)
   // ===========================================================================
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -466,25 +469,40 @@ export default function QueryBuilderModule({
         <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              2. Sector Activo (BISE 2.0)
+              2. Nivel / Subclaves 31-33
             </h3>
             {clavesScianSel.length > 0 && (
               <button
                 onClick={() => setClavesScianSel([])}
                 className="text-[11px] font-mono text-emerald-400 hover:underline"
               >
-                Ver todas
+                Ver todas ({clavesScianSel.length})
               </button>
             )}
           </div>
 
-          <div className="space-y-1 bg-[#0B0F17] p-2 rounded border border-slate-800">
-            {catalogoScian.length === 0 ? (
-              <div className="px-2 py-2 text-xs text-slate-400 font-mono">
-                31-33 — Industrias manufactureras
-              </div>
-            ) : (
-              catalogoScian.map((it) => {
+          <div className="flex gap-1">
+            {[0, 2, 3, 4, 5, 6].map((n) => (
+              <button
+                key={n}
+                onClick={() => setNivelScianFiltro(n)}
+                className={`flex-1 py-1 rounded text-[10px] font-mono border ${
+                  nivelScianFiltro === n
+                    ? "bg-emerald-600 text-white border-emerald-500"
+                    : "bg-[#0B0F17] text-slate-400 border-slate-800"
+                }`}
+              >
+                {n === 0 ? "Todos" : `${n}d`}
+              </button>
+            ))}
+          </div>
+
+          <div className="max-h-64 overflow-y-auto space-y-1 pr-1 bg-[#0B0F17] p-2 rounded border border-slate-800">
+            {catalogoScian
+              .filter(
+                (it) => nivelScianFiltro === 0 || it.nivel === nivelScianFiltro
+              )
+              .map((it) => {
                 const sel = clavesScianSel.includes(it.codigo_scian);
                 return (
                   <label
@@ -492,7 +510,7 @@ export default function QueryBuilderModule({
                     className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs cursor-pointer border ${
                       sel
                         ? "bg-emerald-950/30 border-emerald-500/40 text-white"
-                        : "border-transparent text-slate-300 hover:bg-slate-900"
+                        : "border-transparent text-slate-400 hover:bg-slate-900"
                     }`}
                   >
                     <input
@@ -508,8 +526,7 @@ export default function QueryBuilderModule({
                     </span>
                   </label>
                 );
-              })
-            )}
+              })}
           </div>
         </div>
       </div>
@@ -522,7 +539,7 @@ export default function QueryBuilderModule({
               registros)
             </h3>
             <p className="text-[11px] text-slate-400">
-              Unidades Económicas y Personal Ocupado Total (BISE 2.0) —{" "}
+              Unidades Económicas y Personal Ocupado (Datos Abiertos INEGI) —{" "}
               {periodoSaicActivo === 0
                 ? "Todos los periodos"
                 : `CE ${periodoSaicActivo}`}
@@ -544,7 +561,7 @@ export default function QueryBuilderModule({
               type="text"
               value={busquedaSaic}
               onChange={(e) => setBusquedaSaic(e.target.value)}
-              placeholder="Buscar municipio..."
+              placeholder="Buscar municipio o clave..."
               className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-48"
             />
 
