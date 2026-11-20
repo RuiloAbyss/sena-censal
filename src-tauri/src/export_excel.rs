@@ -469,7 +469,7 @@ fn escribir_hoja_resumen(
             0,
             0,
             8,
-            "  SENA-CENSAL • REPORTE EJECUTIVO DE ESPECIALIZACIÓN Y CLÚSTERES",
+            "  SENA-CENSAL • REPORTE DE ESPECIALIZACIÓN Y CLÚSTERES",
             &est.titulo,
         )
         .map_err(|e| e.to_string())?;
