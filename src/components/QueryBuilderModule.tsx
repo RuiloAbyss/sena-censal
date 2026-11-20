@@ -31,6 +31,8 @@ interface RegistroSAIC {
   descripcion_scian: string;
   periodo: number;
   valor: number;
+  unidades_economicas: number;
+  personal_ocupado: number;
   es_confidencial: boolean;
 }
 
@@ -44,13 +46,23 @@ const INDICADORES_CPV = [
 
 const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
 
+function perteneceA3133(codigo: string): boolean {
+  const c = codigo.trim();
+  return (
+    c === "31-33" ||
+    c.startsWith("31") ||
+    c.startsWith("32") ||
+    c.startsWith("33")
+  );
+}
+
 export default function QueryBuilderModule({
   fuenteActiva,
   cveEntActiva,
   destinosActivos,
   versionDatos,
 }: Props) {
-  // === FILTROS IDÉNTICOS A DESCARGA PARA CPV ===
+  // === FILTROS CPV ===
   const [periodosCpvSel, setPeriodosCpvSel] = useState<number[]>(PERIODOS_CPV);
   const [indicadoresCpvSel, setIndicadoresCpvSel] = useState<string[]>(
     INDICADORES_CPV.map((i) => i.id)
@@ -58,7 +70,7 @@ export default function QueryBuilderModule({
   const [busquedaCpv, setBusquedaCpv] = useState<string>("");
   const [filasCpv, setFilasCpv] = useState<RegistroCPV[]>([]);
 
-  // === FILTROS IDÉNTICOS A DESCARGA PARA SAIC ===
+  // === FILTROS SAIC (EXCLUSIVAMENTE 31-33) ===
   const [periodoSaicActivo, setPeriodoSaicActivo] = useState<number>(2024);
   const [catalogoScian, setCatalogoScian] = useState<ItemCatalogoScian[]>([]);
   const [clavesScianSel, setClavesScianSel] = useState<string[]>([]);
@@ -69,25 +81,24 @@ export default function QueryBuilderModule({
 
   const [cargando, setCargando] = useState<boolean>(false);
 
-  // Lista de CVEGEOs seleccionados en la barra superior de Ámbito Geográfico
   const cvegeosActivos = useMemo(
     () => destinosActivos.map((d) => d.cvegeo),
     [destinosActivos]
   );
 
-  // Cargar catálogo SCIAN del periodo activo en SQLite cuando estamos en SAIC
+  // Cargar catálogo SCIAN del periodo activo en SQLite (filtrado a 31-33)
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
     invoke<ItemCatalogoScian[]>("obtener_catalogo_scian_local", {
       periodo: periodoSaicActivo,
     })
-      .then((items) => {
-        setCatalogoScian(items);
-      })
+      .then((items) =>
+        setCatalogoScian(items.filter((it) => perteneceA3133(it.codigo_scian)))
+      )
       .catch(console.error);
   }, [fuenteActiva, periodoSaicActivo, versionDatos]);
 
-  // ACTUALIZACIÓN DINÁMICA DE LA TABLA CPV
+  // Actualización dinámica de la tabla CPV
   useEffect(() => {
     if (fuenteActiva !== "CPV") return;
     setCargando(true);
@@ -109,7 +120,7 @@ export default function QueryBuilderModule({
     versionDatos,
   ]);
 
-  // ACTUALIZACIÓN DINÁMICA DE LA TABLA SAIC
+  // Actualización dinámica de la tabla SAIC (31-33)
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
     setCargando(true);
@@ -120,7 +131,9 @@ export default function QueryBuilderModule({
       codigosScianFiltro: clavesScianSel,
       nivelScian: nivelScianFiltro,
     })
-      .then((res) => setFilasSaic(res))
+      .then((res) =>
+        setFilasSaic(res.filter((r) => perteneceA3133(r.codigo_scian)))
+      )
       .catch(console.error)
       .finally(() => setCargando(false));
   }, [
@@ -168,7 +181,15 @@ export default function QueryBuilderModule({
   const saicFiltradasTexto = useMemo(() => {
     const q = busquedaSaic.trim().toLowerCase();
     return filasSaic.filter((r) => {
-      if (soloConValor && r.valor <= 0) return false;
+      if (!perteneceA3133(r.codigo_scian)) return false;
+      if (
+        soloConValor &&
+        r.unidades_economicas <= 0 &&
+        r.personal_ocupado <= 0 &&
+        r.valor <= 0
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         r.cvegeo.toLowerCase().includes(q) ||
@@ -189,10 +210,11 @@ export default function QueryBuilderModule({
         csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.indicador_id}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
       }
     } else {
-      filename = `saic_${cveEntActiva}_${periodoSaicActivo}.csv`;
-      csv = "CVEGEO,Municipio_Locacion,Codigo_SCIAN,Actividad_Economica,Periodo,Valor,Estatus\n";
+      filename = `saic_31_33_${cveEntActiva}_${periodoSaicActivo}.csv`;
+      csv =
+        "CVEGEO,Municipio_Locacion,Codigo_SCIAN,Actividad_Economica,Periodo,Unidades_Economicas,Personal_Ocupado,Estatus\n";
       for (const r of saicFiltradasTexto) {
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}",${r.periodo},${r.valor},"${r.es_confidencial ? "Reservado Art.38" : "Publico"}"\n`;
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}",${r.periodo},${r.unidades_economicas},${r.personal_ocupado},"${r.es_confidencial ? "Reservado Art.38" : "Publico"}"\n`;
       }
     }
     const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
@@ -205,12 +227,11 @@ export default function QueryBuilderModule({
   }
 
   // ===========================================================================
-  // RENDERIZADO 1: CONSULTA DINÁMICA CPV (CON MISMOS FILTROS QUE DESCARGA CPV)
+  // VISTA 1: CONSULTA DINÁMICA CPV (POBLACIÓN Y VIVIENDA)
   // ===========================================================================
   if (fuenteActiva === "CPV") {
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Panel Izquierdo: Mismos filtros de Años Censales e Indicadores de CpvModule */}
         <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-5">
           <div className="space-y-2.5">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
@@ -304,7 +325,6 @@ export default function QueryBuilderModule({
           </div>
         </div>
 
-        {/* Panel Derecho: Tabla Dinámica CPV */}
         <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
             <div>
@@ -322,7 +342,7 @@ export default function QueryBuilderModule({
                 type="text"
                 value={busquedaCpv}
                 onChange={(e) => setBusquedaCpv(e.target.value)}
-                placeholder="Buscar municipio o indicador en la tabla..."
+                placeholder="Buscar municipio o indicador..."
                 className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-56"
               />
               <button
@@ -406,15 +426,14 @@ export default function QueryBuilderModule({
   }
 
   // ===========================================================================
-  // RENDERIZADO 2: CONSULTA DINÁMICA SAIC (CON MISMOS FILTROS QUE DESCARGA SAIC)
+  // VISTA 2: CONSULTA DINÁMICA SAIC (EXCLUSIVAMENTE INDUSTRIA 31-33)
   // ===========================================================================
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      {/* Panel Izquierdo: Mismos filtros de Periodo Censal y Claves SCIAN de SaicModule */}
       <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="space-y-2">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 border-b border-slate-800 pb-2">
-            1. Periodo Censal SAIC
+            1. Periodo Censal SAIC (31-33)
           </h3>
           <div className="grid grid-cols-2 gap-1.5">
             {PERIODOS_SAIC.map((anio) => {
@@ -442,7 +461,7 @@ export default function QueryBuilderModule({
         <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              2. Nivel / Actividades SCIAN
+              2. Subclaves 31-33
             </h3>
             {clavesScianSel.length > 0 && (
               <button
@@ -504,16 +523,15 @@ export default function QueryBuilderModule({
         </div>
       </div>
 
-      {/* Panel Derecho: Tabla Dinámica SAIC */}
       <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <div>
             <h3 className="text-xs font-bold uppercase tracking-wider text-white">
-              Datos Descargados en Tabla SAIC {periodoSaicActivo} (
-              {saicFiltradasTexto.length} registros)
+              Datos Descargados SAIC • Clave 31-33 ({saicFiltradasTexto.length}{" "}
+              registros)
             </h3>
             <p className="text-[11px] text-slate-400">
-              Actualización dinámica al cambiar estado, municipio, periodo o rama SCIAN.
+              Unidades Económicas y Personal Ocupado del sector 31-33 para el periodo {periodoSaicActivo}.
             </p>
           </div>
 
@@ -524,14 +542,14 @@ export default function QueryBuilderModule({
                 checked={soloConValor}
                 onChange={(e) => setSoloConValor(e.target.checked)}
               />
-              <span>Solo valor &gt; 0</span>
+              <span>Solo con dato &gt; 0</span>
             </label>
 
             <input
               type="text"
               value={busquedaSaic}
               onChange={(e) => setBusquedaSaic(e.target.value)}
-              placeholder="Buscar municipio o actividad..."
+              placeholder="Buscar municipio o clave 31-33..."
               className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-52"
             />
 
@@ -556,13 +574,16 @@ export default function QueryBuilderModule({
                 </th>
                 <th className="p-2.5 border-b border-slate-800">SCIAN</th>
                 <th className="p-2.5 border-b border-slate-800">
-                  Actividad Económica
+                  Actividad (31-33)
                 </th>
                 <th className="p-2.5 border-b border-slate-800 text-center">
                   Periodo
                 </th>
                 <th className="p-2.5 border-b border-slate-800 text-right">
-                  Valor
+                  Unidades Econ.
+                </th>
+                <th className="p-2.5 border-b border-slate-800 text-right">
+                  Personal Ocup.
                 </th>
                 <th className="p-2.5 border-b border-slate-800 text-center">
                   Estatus
@@ -573,19 +594,19 @@ export default function QueryBuilderModule({
               {cargando ? (
                 <tr>
                   <td
-                    colSpan={7}
+                    colSpan={8}
                     className="p-10 text-center text-slate-400 font-mono"
                   >
-                    Actualizando tabla SAIC desde SQLite...
+                    Actualizando tabla SAIC 31-33 desde SQLite...
                   </td>
                 </tr>
               ) : saicFiltradasTexto.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
+                    colSpan={8}
                     className="p-10 text-center text-slate-500 font-mono"
                   >
-                    No hay registros descargados en saic_economia para el periodo {periodoSaicActivo} y filtros seleccionados.
+                    No hay registros descargados de la clave 31-33 para el periodo {periodoSaicActivo} y filtros seleccionados.
                   </td>
                 </tr>
               ) : (
@@ -607,15 +628,18 @@ export default function QueryBuilderModule({
                     <td className="p-2.5 font-mono text-center text-slate-300">
                       {r.periodo}
                     </td>
+                    <td className="p-2.5 font-mono text-right font-bold text-emerald-300">
+                      {r.unidades_economicas.toLocaleString("es-MX")}
+                    </td>
                     <td className="p-2.5 font-mono text-right font-bold text-white">
-                      {r.valor.toLocaleString("es-MX")}
+                      {r.personal_ocupado.toLocaleString("es-MX")}
                     </td>
                     <td className="p-2.5 text-center">
                       {r.es_confidencial ? (
                         <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           Art. 38
                         </span>
-                      ) : r.valor > 0 ? (
+                      ) : r.unidades_economicas > 0 || r.personal_ocupado > 0 ? (
                         <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">
                           Público
                         </span>

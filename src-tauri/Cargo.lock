@@ -3450,6 +3450,7 @@ dependencies = [
 name = "sena-censal"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "csv",
  "reqwest 0.12.28",
  "rusqlite",
