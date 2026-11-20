@@ -198,7 +198,6 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
         ",
     )?;
 
-    // Migraciones automáticas para bases de datos existentes
     let _ = conn.execute(
         "ALTER TABLE saic_economia ADD COLUMN unidades_economicas REAL NOT NULL DEFAULT 0.0",
         [],
@@ -484,6 +483,23 @@ pub fn insertar_lote_saic(db_path: &PathBuf, lote: &[RegistroSAIC]) -> Result<us
 
 // === CONSULTAS DINÁMICAS POR TABLA ===
 
+fn extraer_id_numerico_rango(indicador_id: &str) -> Option<&str> {
+    if let Some(suf) = indicador_id
+        .strip_prefix("RANGOS_EDAD:")
+        .or_else(|| indicador_id.strip_prefix("RANGOS_EDAD_4:"))
+        .or_else(|| indicador_id.strip_prefix("POBLACION_RANGOS_EDAD:"))
+    {
+        return Some(suf.trim());
+    }
+    if indicador_id.len() == 10
+        && indicador_id.starts_with("1002000")
+        && !matches!(indicador_id, "1002000001" | "1002000002" | "1002000003")
+    {
+        return Some(indicador_id);
+    }
+    None
+}
+
 pub fn consultar_cpv_dinamico_db(
     db_path: &PathBuf,
     cve_ent: &str,
@@ -517,6 +533,15 @@ pub fn consultar_cpv_dinamico_db(
     let set_per: HashSet<i32> = periodos_filtro.iter().copied().collect();
     let set_ind: HashSet<&str> = indicadores_filtro.iter().map(|s| s.as_str()).collect();
 
+    let pide_todos_rangos = set_ind.contains("POBLACION_RANGOS_EDAD")
+        || set_ind.contains("RANGOS_EDAD")
+        || set_ind.contains("RANGOS_EDAD_4");
+
+    let rangos_especificos: HashSet<&str> = indicadores_filtro
+        .iter()
+        .filter_map(|s| extraer_id_numerico_rango(s))
+        .collect();
+
     let mut lista = Vec::new();
     for r in rows.flatten() {
         if !set_geo.is_empty() && !set_geo.contains(r.cvegeo.as_str()) {
@@ -527,9 +552,13 @@ pub fn consultar_cpv_dinamico_db(
         }
         if !set_ind.is_empty() {
             let coincide_directo = set_ind.contains(r.indicador_id.as_str());
-            let coincide_rangos = set_ind.contains("RANGOS_EDAD_4")
-                && r.indicador_id.starts_with("RANGOS_EDAD_4:");
-            if !coincide_directo && !coincide_rangos {
+            let id_rango_fila = extraer_id_numerico_rango(r.indicador_id.as_str());
+            let coincide_todos_rangos = pide_todos_rangos && id_rango_fila.is_some();
+            let coincide_rango_especifico = id_rango_fila
+                .map(|rid| rangos_especificos.contains(rid))
+                .unwrap_or(false);
+
+            if !coincide_directo && !coincide_todos_rangos && !coincide_rango_especifico {
                 continue;
             }
         }

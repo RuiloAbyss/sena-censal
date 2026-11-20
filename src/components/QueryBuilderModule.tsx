@@ -37,11 +37,40 @@ interface RegistroSAIC {
 }
 
 const PERIODOS_CPV = [1990, 2000, 2010, 2020];
+
 const INDICADORES_CPV = [
-  { id: "1002000001", descripcion: "Población total" },
-  { id: "1002000002", descripcion: "Población total hombres" },
-  { id: "1002000003", descripcion: "Población total mujeres" },
-  { id: "RANGOS_EDAD_4", descripcion: "Población total en rango de 4 años" },
+  { id: "1002000001", etiqueta: "1002000001", descripcion: "Población total" },
+  { id: "1002000002", etiqueta: "1002000002", descripcion: "Población total hombres" },
+  { id: "1002000003", etiqueta: "1002000003", descripcion: "Población total mujeres" },
+  {
+    id: "POBLACION_RANGOS_EDAD",
+    etiqueta: "RANGOS_EDAD",
+    descripcion: "Población en rangos de edad",
+  },
+];
+
+const RANGOS_EDAD_FILTRO = [
+  { id: "1002000058", etiqueta: "0 - 4" },
+  { id: "1002000061", etiqueta: "5 - 9" },
+  { id: "1002000064", etiqueta: "10 - 14" },
+  { id: "1002000067", etiqueta: "15 - 19" },
+  { id: "1002000070", etiqueta: "20 - 24" },
+  { id: "1002000073", etiqueta: "25 - 29" },
+  { id: "1002000076", etiqueta: "30 - 34" },
+  { id: "1002000079", etiqueta: "35 - 39" },
+  { id: "1002000082", etiqueta: "40 - 44" },
+  { id: "1002000085", etiqueta: "45 - 49" },
+  { id: "1002000088", etiqueta: "50 - 54" },
+  { id: "1002000091", etiqueta: "55 - 59" },
+  { id: "1002000094", etiqueta: "60 - 64" },
+  { id: "1002000097", etiqueta: "65 - 69" },
+  { id: "1002000100", etiqueta: "70 - 74" },
+  { id: "1002000103", etiqueta: "75 - 79" },
+  { id: "1002000106", etiqueta: "80 - 84" },
+  { id: "1002000109", etiqueta: "85 - 89" },
+  { id: "1002000112", etiqueta: "90 - 94" },
+  { id: "1002000115", etiqueta: "95 - 99" },
+  { id: "1002000118", etiqueta: "100+" },
 ];
 
 const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
@@ -56,6 +85,13 @@ function perteneceA3133(codigo: string): boolean {
   );
 }
 
+function formatearIdIndicadorCpv(indicadorId: string): string {
+  return indicadorId
+    .replace(/^RANGOS_EDAD_4:/, "EDAD:")
+    .replace(/^RANGOS_EDAD:/, "EDAD:")
+    .replace(/^POBLACION_RANGOS_EDAD:/, "EDAD:");
+}
+
 export default function QueryBuilderModule({
   fuenteActiva,
   cveEntActiva,
@@ -67,6 +103,7 @@ export default function QueryBuilderModule({
   const [indicadoresCpvSel, setIndicadoresCpvSel] = useState<string[]>(
     INDICADORES_CPV.map((i) => i.id)
   );
+  const [subRangosFiltro, setSubRangosFiltro] = useState<string[]>([]);
   const [busquedaCpv, setBusquedaCpv] = useState<string>("");
   const [filasCpv, setFilasCpv] = useState<RegistroCPV[]>([]);
 
@@ -86,6 +123,26 @@ export default function QueryBuilderModule({
     [destinosActivos]
   );
 
+  const rangosEdadActivo = indicadoresCpvSel.includes("POBLACION_RANGOS_EDAD");
+
+  const indicadoresPayloadConsulta = useMemo(() => {
+    const salida: string[] = [];
+    for (const id of indicadoresCpvSel) {
+      if (id === "POBLACION_RANGOS_EDAD") {
+        if (subRangosFiltro.length > 0) {
+          for (const rid of subRangosFiltro) {
+            salida.push(`RANGOS_EDAD:${rid}`);
+          }
+        } else {
+          salida.push("POBLACION_RANGOS_EDAD");
+        }
+      } else {
+        salida.push(id);
+      }
+    }
+    return salida;
+  }, [indicadoresCpvSel, subRangosFiltro]);
+
   useEffect(() => {
     if (fuenteActiva !== "SAIC") return;
     const perCat = periodoSaicActivo === 0 ? 2019 : periodoSaicActivo;
@@ -100,12 +157,16 @@ export default function QueryBuilderModule({
 
   useEffect(() => {
     if (fuenteActiva !== "CPV") return;
+    if (periodosCpvSel.length === 0 || indicadoresPayloadConsulta.length === 0) {
+      setFilasCpv([]);
+      return;
+    }
     setCargando(true);
     invoke<RegistroCPV[]>("consultar_cpv_dinamico", {
       cveEnt: cveEntActiva,
       cvegeosFiltro: cvegeosActivos,
       periodosFiltro: periodosCpvSel,
-      indicadoresFiltro: indicadoresCpvSel,
+      indicadoresFiltro: indicadoresPayloadConsulta,
     })
       .then((res) => setFilasCpv(res))
       .catch(console.error)
@@ -115,7 +176,7 @@ export default function QueryBuilderModule({
     cveEntActiva,
     cvegeosActivos,
     periodosCpvSel,
-    indicadoresCpvSel,
+    indicadoresPayloadConsulta,
     versionDatos,
   ]);
 
@@ -156,6 +217,12 @@ export default function QueryBuilderModule({
     );
   }
 
+  function toggleSubRango(rid: string) {
+    setSubRangosFiltro((prev) =>
+      prev.includes(rid) ? prev.filter((x) => x !== rid) : [...prev, rid]
+    );
+  }
+
   function toggleClaveScian(codigo: string) {
     setClavesScianSel((prev) =>
       prev.includes(codigo)
@@ -172,7 +239,7 @@ export default function QueryBuilderModule({
         r.cvegeo.toLowerCase().includes(q) ||
         r.nomgeo.toLowerCase().includes(q) ||
         r.indicador_nombre.toLowerCase().includes(q) ||
-        r.indicador_id.includes(q)
+        r.indicador_id.toLowerCase().includes(q)
     );
   }, [filasCpv, busquedaCpv]);
 
@@ -205,7 +272,7 @@ export default function QueryBuilderModule({
       filename = `cpv_${cveEntActiva}.csv`;
       csv = "CVEGEO,Municipio_Locacion,ID_Indicador,Indicador,Periodo,Valor\n";
       for (const r of cpvFiltradasTexto) {
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.indicador_id}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
+        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${formatearIdIndicadorCpv(r.indicador_id)}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
       }
     } else {
       const sufPeriodo = periodoSaicActivo === 0 ? "todos" : periodoSaicActivo;
@@ -313,8 +380,8 @@ export default function QueryBuilderModule({
                       checked={act}
                       onChange={() => toggleIndicadorCpv(ind.id)}
                     />
-                    <span className="font-mono text-[10px] text-emerald-400">
-                      {ind.id}
+                    <span className="font-mono text-[10px] text-emerald-400 shrink-0">
+                      {ind.etiqueta}
                     </span>
                     <span className="truncate">{ind.descripcion}</span>
                   </label>
@@ -322,6 +389,42 @@ export default function QueryBuilderModule({
               })}
             </div>
           </div>
+
+          {rangosEdadActivo && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  Filtrar rangos ({subRangosFiltro.length === 0 ? "Todos" : subRangosFiltro.length})
+                </h4>
+                {subRangosFiltro.length > 0 && (
+                  <button
+                    onClick={() => setSubRangosFiltro([])}
+                    className="text-[10px] font-mono text-emerald-400 hover:underline"
+                  >
+                    Ver todos
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1 max-h-40 overflow-y-auto bg-[#0B0F17] p-2 rounded border border-slate-800">
+                {RANGOS_EDAD_FILTRO.map((r) => {
+                  const sel = subRangosFiltro.includes(r.id);
+                  return (
+                    <button
+                      key={r.id}
+                      onClick={() => toggleSubRango(r.id)}
+                      className={`px-1.5 py-1 rounded text-[10px] font-mono border transition ${
+                        sel
+                          ? "bg-emerald-600 text-white border-emerald-500 font-bold"
+                          : "bg-[#111726] text-slate-400 border-slate-800 hover:border-slate-700"
+                      }`}
+                    >
+                      {r.etiqueta}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="lg:col-span-8 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-3">
@@ -342,7 +445,7 @@ export default function QueryBuilderModule({
                 type="text"
                 value={busquedaCpv}
                 onChange={(e) => setBusquedaCpv(e.target.value)}
-                placeholder="Buscar municipio o indicador..."
+                placeholder="Buscar municipio o rango..."
                 className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-56"
               />
               <button
@@ -405,7 +508,7 @@ export default function QueryBuilderModule({
                       <td className="p-2.5 text-slate-200">{r.nomgeo}</td>
                       <td className="p-2.5 text-slate-300">
                         <span className="font-mono text-[10px] text-slate-500 mr-1.5">
-                          [{r.indicador_id}]
+                          [{formatearIdIndicadorCpv(r.indicador_id)}]
                         </span>
                         {r.indicador_nombre}
                       </td>

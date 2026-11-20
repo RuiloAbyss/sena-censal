@@ -291,7 +291,7 @@ async fn encolar_descarga_cpv(
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Precargando paquete ITER estatal y catálogo de rangos...".into(),
+        mensaje: "Descargando tabulados estatales oficiales del INEGI...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -314,7 +314,6 @@ async fn encolar_descarga_cpv(
         let mut recolectados: Vec<RegistroCPV> = Vec::new();
         let mut completados = 0usize;
 
-        // Procesar en lotes concurrentes de 4 locaciones para acelerar sin saturar BISE 2.0
         for chunk in solicitud.destinos.chunks(4) {
             let mut handles = Vec::with_capacity(chunk.len());
             for dest in chunk {
@@ -380,7 +379,28 @@ async fn encolar_descarga_cpv(
             emitir_hud(&app, &db_path, &tareas_arc);
         }
 
+        if recolectados.is_empty() {
+            mod_tarea(&tareas_arc, id, |t| {
+                t.fase = "ERROR".into();
+                t.progreso_descarga = 100;
+                t.progreso_insercion = 0;
+                t.registros_procesados = 0;
+                t.mensaje = "No se obtuvieron registros CPV del INEGI para los filtros elegidos. Verifica tu conexión o token BISE.".into();
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+            return;
+        }
+
         let total_filas = recolectados.len();
+        let total_rangos = recolectados
+            .iter()
+            .filter(|r| {
+                r.indicador_id.starts_with("RANGOS_EDAD:")
+                    || r.indicador_id.starts_with("RANGOS_EDAD_4:")
+            })
+            .count();
+        let total_base = total_filas.saturating_sub(total_rangos);
+
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "INSERTANDO_SQLITE".into();
             t.progreso_descarga = 100;
@@ -395,7 +415,10 @@ async fn encolar_descarga_cpv(
                     t.fase = "COMPLETADO".into();
                     t.registros_procesados = insertados;
                     t.progreso_insercion = 100;
-                    t.mensaje = format!("{} registros CPV confirmados en SQLite.", insertados);
+                    t.mensaje = format!(
+                        "{} registros CPV confirmados ({} totales, {} rangos de edad).",
+                        insertados, total_base, total_rangos
+                    );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
                 let _ = app.emit("data:updated", ());
@@ -646,11 +669,19 @@ async fn probar_token_inegi_cmd(token: String) -> Result<String, String> {
     {
         let per = obs
             .get("TIME_PERIOD")
-            .and_then(|p| p.as_str().map(|s| s.to_string()).or_else(|| p.as_i64().map(|n| n.to_string())))
+            .and_then(|p| {
+                p.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.as_i64().map(|n| n.to_string()))
+            })
             .unwrap_or_default();
         let v = obs
             .get("OBS_VALUE")
-            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())))
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| s.to_string())
+                    .or_else(|| v.as_f64().map(|n| n.to_string()))
+            })
             .unwrap_or_default();
         return Ok(format!(
             "Conexión exitosa con BISE 2.0 • Indicador 5300000018 (Periodo {}: Valor {})",

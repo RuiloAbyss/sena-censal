@@ -97,8 +97,10 @@ export default function CpvModule({
   function estaRangoDescargado(rangoId: string): boolean {
     if (destinos.length === 0 || periodosSel.length === 0) return false;
     const cve = destinos[0].cvegeo;
-    return periodosSel.some((p) =>
-      setLlavesCpv.has(`${cve}|RANGOS_EDAD_4:${rangoId}|${p}`)
+    return periodosSel.some(
+      (p) =>
+        setLlavesCpv.has(`${cve}|RANGOS_EDAD:${rangoId}|${p}`) ||
+        setLlavesCpv.has(`${cve}|RANGOS_EDAD_4:${rangoId}|${p}`)
     );
   }
 
@@ -115,7 +117,7 @@ export default function CpvModule({
     const listaRangos = RANGOS_EDAD_CPV.filter((r) =>
       rangosSel.includes(r.id)
     ).map((r) => ({
-      id: `RANGOS_EDAD_4:${r.id}`,
+      id: `RANGOS_EDAD:${r.id}`,
       descripcion: r.descripcion,
     }));
 
@@ -159,7 +161,7 @@ export default function CpvModule({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
         <div>
           <h2 className="text-sm font-bold text-white">
-            Censos de Población y Vivienda (CPV — ITER + BISE 2.0)
+            Censos de Población y Vivienda (CPV — Tabulados INEGI + BISE 2.0)
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             Descarga masiva con filtrado exacto:{" "}
@@ -201,7 +203,6 @@ export default function CpvModule({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Columna izquierda: Años + Totales base */}
         <div className="lg:col-span-4 space-y-5">
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
@@ -251,7 +252,7 @@ export default function CpvModule({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                2. Totales Base (ITER / BISE)
+                2. Totales Base
               </h3>
               <button
                 onClick={() =>
@@ -309,11 +310,10 @@ export default function CpvModule({
           </div>
         </div>
 
-        {/* Columna derecha: 21 Rangos quinquenales de edad */}
         <div className="lg:col-span-8 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-              3. Rangos Quinquenales de Edad ({rangosSel.length} /{" "}
+              3. Población en rangos de edad ({rangosSel.length} /{" "}
               {RANGOS_EDAD_CPV.length})
             </h3>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -369,10 +369,10 @@ export default function CpvModule({
           </div>
 
           <p className="text-[11px] text-slate-500">
-            Los totales de 2010 y 2020 se cargan en bloque desde los paquetes
-            estatales ITER del INEGI y los rangos quinquenales por municipio se
-            descargan en lotes paralelos desde BISE 2.0 con caché local en
-            disco.
+            Los censos 2010 y 2020 se leen directo en bloque desde los Tabulados
+            Básicos estatales del INEGI (con todos los municipios y grupos
+            quinquenales); 1990 y 2000 se completan desde BISE 2.0 con caché
+            local.
           </p>
         </div>
       </div>
