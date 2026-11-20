@@ -385,12 +385,22 @@ async fn encolar_descarga_cpv(
         }
 
         if recolectados.is_empty() {
+            let diag = cpv::obtener_ultimo_diagnostico_cpv();
+            let msg_error = if diag.is_empty() {
+                "No se obtuvieron registros CPV del INEGI para los filtros elegidos. Verifica tu conexión o token BISE.".to_string()
+            } else {
+                format!(
+                    "No se obtuvieron registros CPV para los filtros elegidos. Diagnóstico: {}",
+                    diag
+                )
+            };
+
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
                 t.progreso_descarga = 100;
                 t.progreso_insercion = 0;
                 t.registros_procesados = 0;
-                t.mensaje = "No se obtuvieron registros CPV del INEGI para los filtros elegidos. Verifica tu conexión o token BISE.".into();
+                t.mensaje = msg_error;
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;

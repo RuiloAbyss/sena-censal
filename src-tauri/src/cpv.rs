@@ -2,13 +2,15 @@ use crate::config::obtener_token_inegi;
 use crate::db::{DestinoGeo, RegistroCPV};
 use calamine::{open_workbook_auto_from_rs, Data, Reader};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, REFERER};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -53,17 +55,47 @@ const IDS_BASE_CPV: &[&str] = &["1002000001", "1002000002", "1002000003"];
 
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// Mapa parseado desde el tabulado oficial del INEGI:
 /// cvegeo -> (indicador_id -> valor)
-/// Donde indicador_id es "1002000001", "1002000002", "1002000003" o "RANGOS_EDAD:<id>"
 type MapaTabuladoEntidad = HashMap<String, HashMap<String, f64>>;
 
-/// Respaldo BISE por cvegeo: indicador_id -> Vec<(anio, valor)>
+/// indicador_id -> Vec<(anio, valor)>
 type MapaBiseGeo = HashMap<String, Vec<(i32, f64)>>;
 
-static CACHE_TABULADO: OnceLock<Mutex<HashMap<(String, i32), MapaTabuladoEntidad>>> =
+struct CatalogoNombresGeo {
+    entidades: HashMap<String, String>,
+    municipios: HashMap<String, String>,
+}
+
+/// Caché de tabulados estatales: guarda `Some(mapa)` o `None` para no repetir descargas fallidas por municipio
+static CACHE_TABULADO: OnceLock<Mutex<HashMap<(String, i32), Option<MapaTabuladoEntidad>>>> =
     OnceLock::new();
 static CACHE_BISE_GEO: OnceLock<Mutex<HashMap<String, MapaBiseGeo>>> = OnceLock::new();
+static CONSULTADOS_HISTORICO_OK: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+static PREFERIR_GEO_LARGO_BISE: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTICO_CPV: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn limpiar_diagnostico_cpv() {
+    let diag = DIAGNOSTICO_CPV.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = diag.lock() {
+        g.clear();
+    }
+}
+
+fn registrar_diagnostico(msg: String) {
+    let diag = DIAGNOSTICO_CPV.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = diag.lock() {
+        if g.len() < 4 && !g.contains(&msg) {
+            g.push(msg);
+        }
+    }
+}
+
+pub fn obtener_ultimo_diagnostico_cpv() -> String {
+    let diag = DIAGNOSTICO_CPV.get_or_init(|| Mutex::new(Vec::new()));
+    diag.lock()
+        .map(|g| g.join(" | "))
+        .unwrap_or_default()
+}
 
 fn nombre_oficial_rango(r_id: &str) -> String {
     RANGOS_OFICIALES
@@ -112,7 +144,45 @@ fn abreviaturas_cpv2020(cve_ent: &str) -> &'static [&'static str] {
     }
 }
 
-/// Normaliza texto colapsando saltos de línea, tabuladores y espacios no separables (\u{00A0})
+fn abreviaturas_cpv_historico(cve_ent: &str) -> &'static [&'static str] {
+    match cve_ent.trim() {
+        "00" => &["NAL", "EUM", "Nal"],
+        "01" => &["Ags", "AGS"],
+        "02" => &["BC", "Bc"],
+        "03" => &["BCS", "Bcs"],
+        "04" => &["Camp", "Cam"],
+        "05" => &["Coah", "Coa"],
+        "06" => &["Col"],
+        "07" => &["Chis", "Chs", "Chp"],
+        "08" => &["Chih", "Chi"],
+        "09" => &["DF", "CDMX"],
+        "10" => &["Dgo", "Dur"],
+        "11" => &["Gto", "Gua"],
+        "12" => &["Gro", "Gue"],
+        "13" => &["Hgo", "Hid"],
+        "14" => &["Jal"],
+        "15" => &["Mex"],
+        "16" => &["Mich", "Mic"],
+        "17" => &["Mor"],
+        "18" => &["Nay"],
+        "19" => &["NL", "NLE"],
+        "20" => &["Oax"],
+        "21" => &["Pue"],
+        "22" => &["Qro", "Que"],
+        "23" => &["QR", "QRoo", "Qroo"],
+        "24" => &["SLP", "Slp"],
+        "25" => &["Sin"],
+        "26" => &["Son"],
+        "27" => &["Tab"],
+        "28" => &["Tamps", "Tam"],
+        "29" => &["Tlax", "Tla"],
+        "30" => &["Ver"],
+        "31" => &["Yuc"],
+        "32" => &["Zac"],
+        _ => &["NAL"],
+    }
+}
+
 fn normalizar_texto(s: &str) -> String {
     let limpio = s
         .replace('\u{00A0}', " ")
@@ -130,12 +200,55 @@ fn normalizar_texto(s: &str) -> String {
     limpio.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn es_archivo_excel_valido(bytes: &[u8]) -> bool {
+fn es_archivo_excel_o_zip(bytes: &[u8]) -> bool {
     bytes.len() > 512
         && (bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]))
 }
 
-fn construir_cliente_cpv() -> Result<reqwest::Client, String> {
+fn cargar_catalogo_nombres_geo(db_path: &PathBuf, cve_ent: &str) -> CatalogoNombresGeo {
+    let mut entidades = HashMap::new();
+    let mut municipios = HashMap::new();
+
+    if let Ok(conn) = Connection::open(db_path) {
+        if let Ok(mut stmt) = conn.prepare("SELECT cve_ent, nomgeo FROM cat_entidades") {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (cve, nom) in rows.flatten() {
+                    let norm = normalizar_texto(&nom);
+                    if !norm.is_empty() {
+                        entidades.insert(norm, cve.trim().to_string());
+                    }
+                }
+            }
+        }
+
+        if cve_ent != "00" && !cve_ent.is_empty() {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT cve_mun, nomgeo FROM cat_municipios WHERE cve_ent = ?1")
+            {
+                if let Ok(rows) = stmt.query_map(params![cve_ent], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (cve, nom) in rows.flatten() {
+                        let norm = normalizar_texto(&nom);
+                        if !norm.is_empty() {
+                            municipios.insert(norm, cve.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CatalogoNombresGeo {
+        entidades,
+        municipios,
+    }
+}
+
+/// Cliente para descargar archivos estáticos Excel/ZIP de Tabulados del INEGI
+fn construir_cliente_archivos() -> Result<reqwest::Client, String> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
     headers.insert(
@@ -152,22 +265,27 @@ fn construir_cliente_cpv() -> Result<reqwest::Client, String> {
         .user_agent(CHROME_UA)
         .default_headers(headers)
         .build()
-        .map_err(|e| format!("Error inicializando cliente HTTP CPV: {}", e))
+        .map_err(|e| format!("Error inicializando cliente HTTP archivos CPV: {}", e))
 }
 
-fn intentar_curl_archivo(url: &str, ruta_tmp: &PathBuf) -> Option<Vec<u8>> {
+/// Cliente limpio exclusivo para la API BISE 2.0 (sin Accept/Referer que provoquen HTTP 406)
+fn construir_cliente_bise() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .build()
+        .map_err(|e| format!("Error inicializando cliente HTTP BISE: {}", e))
+}
+
+fn intentar_curl_bytes(url: &str, ruta_tmp: &PathBuf) -> Option<Vec<u8>> {
     let ruta_str = ruta_tmp.to_str()?;
     let status = Command::new("curl")
         .args([
             "-fsSL",
             "--max-time",
-            "60",
+            "45",
             "-A",
             CHROME_UA,
-            "-H",
-            "Accept: */*",
-            "-H",
-            "Referer: https://www.inegi.org.mx/programas/ccpv/2020/",
             "-o",
             ruta_str,
             url,
@@ -242,6 +360,42 @@ fn urls_tabulado_candidatas(cve_ent: &str, periodo: i32) -> Vec<(String, &'stati
                 ));
             }
         }
+        2000 => {
+            for abrev in abreviaturas_cpv_historico(ent) {
+                urls.push((
+                    format!(
+                        "https://www.inegi.org.mx/contenidos/programas/ccpv/2000/tabulados/CPyV2000_{}_Poblacion.xlsx",
+                        abrev
+                    ),
+                    "xlsx",
+                ));
+                urls.push((
+                    format!(
+                        "https://www.inegi.org.mx/contenidos/programas/ccpv/2000/tabulados/CPyV2000_{}_Poblacion.xls",
+                        abrev
+                    ),
+                    "xls",
+                ));
+            }
+        }
+        1990 => {
+            for abrev in abreviaturas_cpv_historico(ent) {
+                urls.push((
+                    format!(
+                        "https://www.inegi.org.mx/contenidos/programas/ccpv/1990/tabulados/CPyV90_{}_Poblacion.xlsx",
+                        abrev
+                    ),
+                    "xlsx",
+                ));
+                urls.push((
+                    format!(
+                        "https://www.inegi.org.mx/contenidos/programas/ccpv/1990/tabulados/CPyV90_{}_Poblacion.xls",
+                        abrev
+                    ),
+                    "xls",
+                ));
+            }
+        }
         _ => {}
     }
 
@@ -274,7 +428,12 @@ fn celda_a_numero(cell: &Data) -> Option<f64> {
                 .replace('\u{00A0}', "")
                 .replace(',', "")
                 .replace(' ', "");
-            if limpio.is_empty() || limpio == "*" || limpio.eq_ignore_ascii_case("N/D") {
+            if limpio.is_empty()
+                || limpio == "*"
+                || limpio == "-"
+                || limpio.eq_ignore_ascii_case("N/D")
+                || limpio.eq_ignore_ascii_case("NS")
+            {
                 None
             } else {
                 limpio.parse::<f64>().ok()
@@ -288,6 +447,10 @@ fn extraer_clave_entidad(texto: &str) -> Option<String> {
     let t = texto.trim();
     let digitos: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digitos.is_empty() || digitos.len() > 2 {
+        return None;
+    }
+    let resto = t[digitos.len()..].trim();
+    if !resto.is_empty() && !resto.chars().next().unwrap_or(' ').is_alphabetic() {
         return None;
     }
     let n = digitos.parse::<u32>().ok()?;
@@ -304,6 +467,26 @@ fn extraer_clave_municipio(texto: &str, ent_actual: &str) -> Option<String> {
     if digitos.is_empty() {
         return None;
     }
+    let resto = t[digitos.len()..].trim();
+    if !resto.is_empty() && !resto.chars().next().unwrap_or(' ').is_alphabetic() {
+        return None;
+    }
+    if digitos.len() == 5 && digitos.starts_with(ent_actual) {
+        return Some(digitos[2..5].to_string());
+    }
+    if digitos.len() == 3 {
+        let n = digitos.parse::<u32>().ok()?;
+        return Some(format!("{:03}", n));
+    }
+    None
+}
+
+fn extraer_clave_municipio_flexible(texto: &str, ent_actual: &str) -> Option<String> {
+    let t = texto.trim();
+    let digitos: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digitos.is_empty() {
+        return None;
+    }
     if digitos.len() == 5 && digitos.starts_with(ent_actual) {
         return Some(digitos[2..5].to_string());
     }
@@ -314,10 +497,6 @@ fn extraer_clave_municipio(texto: &str, ent_actual: &str) -> Option<String> {
     None
 }
 
-/// Clasifica la etiqueta de edad del Excel oficial a su clave canónica:
-/// - "Total" / "Total 1/" -> Some("TOTAL")
-/// - "00-04 años" / "0 a 4 años" -> Some("RANGOS_EDAD:1002000058")
-/// - "100 años y más" -> Some("RANGOS_EDAD:1002000118")
 fn clasificar_grupo_edad(etiqueta: &str) -> Option<&'static str> {
     let norm = normalizar_texto(etiqueta);
     if norm.is_empty()
@@ -325,6 +504,8 @@ fn clasificar_grupo_edad(etiqueta: &str) -> Option<&'static str> {
         || norm.contains("nota")
         || norm.contains("fuente")
         || norm.contains("censo")
+        || norm.contains("continua")
+        || norm.contains("concluye")
     {
         return None;
     }
@@ -337,7 +518,6 @@ fn clasificar_grupo_edad(etiqueta: &str) -> Option<&'static str> {
         return Some("TOTAL");
     }
 
-    // Quitar posibles marcas de nota al pie al final (ej. "1/", "2/")
     let sin_nota = norm
         .split_whitespace()
         .filter(|tok| !tok.ends_with('/'))
@@ -401,11 +581,32 @@ fn clasificar_grupo_edad(etiqueta: &str) -> Option<&'static str> {
     None
 }
 
+fn es_etiqueta_edad_desplegada(etiqueta: &str) -> bool {
+    let norm = normalizar_texto(etiqueta);
+    if norm.contains("no especificado")
+        || norm.contains("menor de un")
+        || norm.contains("menores de")
+    {
+        return true;
+    }
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if tokens.len() <= 3
+        && tokens
+            .first()
+            .map(|t| t.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+        && tokens.iter().any(|t| *t == "ano" || *t == "anos")
+    {
+        return true;
+    }
+    false
+}
+
 fn es_fila_de_datos(row: &[Data], c_edad: usize) -> bool {
     let tiene_num_der = row
         .iter()
         .skip(c_edad + 1)
-        .take(5)
+        .take(6)
         .any(|c| celda_a_numero(c).is_some());
     if tiene_num_der {
         return true;
@@ -419,9 +620,8 @@ fn es_fila_de_datos(row: &[Data], c_edad: usize) -> bool {
     false
 }
 
-/// Parsea una hoja individual de un Excel de Tabulados del INEGI.
-/// Devuelve `(mapa_extraido, tiene_col_municipio, tiene_col_tam_loc)`
-fn parsear_hoja_tabulado(
+/// FORMATO A (CPV 2020 y 2010): columnas separadas para Entidad, Municipio y Grupos quinquenales.
+fn parsear_hoja_columnas_separadas(
     filas: &[&[Data]],
     cve_ent_esperada: &str,
 ) -> Option<(MapaTabuladoEntidad, bool, bool)> {
@@ -446,7 +646,6 @@ fn parsear_hoja_tabulado(
             .map(|c| normalizar_texto(&celda_a_texto(c)))
             .collect();
 
-        // Ignorar filas de título del documento (suelen tener solo 1 celda no vacía o frases largas)
         let no_vacias_r = textos_r.iter().filter(|t| !t.is_empty()).count();
         let no_vacias_next = filas
             .get(r + 1)
@@ -464,6 +663,8 @@ fn parsear_hoja_tabulado(
             !t.is_empty()
                 && t.len() <= 45
                 && !t.contains("poblacion total por")
+                && !t.contains("municipio")
+                && !t.contains("entidad")
                 && !t.contains("edad desplegada")
                 && !t.contains("edad simple")
                 && (t.contains("quinquenal") || t.contains("grupos de edad") || t == "edad")
@@ -473,7 +674,6 @@ fn parsear_hoja_tabulado(
             continue;
         };
 
-        // Determinar cuántas filas componen el bloque de encabezado (1, 2 o 3 filas por celdas combinadas)
         let mut fin_hdr = r;
         if let Some(f1) = filas.get(r + 1) {
             if !es_fila_de_datos(f1, c_e) {
@@ -515,6 +715,7 @@ fn parsear_hoja_tabulado(
                 || comb.contains("relacion")
                 || comb.contains("mediana")
                 || comb.contains("relativa")
+                || comb.contains("relativo")
             {
                 continue;
             }
@@ -607,7 +808,7 @@ fn parsear_hoja_tabulado(
                     || norm_m.starts_with("000 ")
                 {
                     mun_actual = "000".to_string();
-                } else if let Some(cl) = extraer_clave_municipio(&txt_m, &ent_actual) {
+                } else if let Some(cl) = extraer_clave_municipio_flexible(&txt_m, &ent_actual) {
                     mun_actual = cl;
                 }
             }
@@ -663,18 +864,314 @@ fn parsear_hoja_tabulado(
     }
 }
 
-/// Evalúa TODAS las hojas del Excel oficial (.xlsx o .xls) y elige automáticamente
-/// la hoja que contiene el desglose municipal + los 21 grupos quinquenales de edad.
+/// FORMATO B (CPV 2000 y 1990): Entidad/Municipio y Grupos quinquenales combinados en la columna 0
+fn parsear_hoja_columna_combinada(
+    filas: &[&[Data]],
+    cve_ent_esperada: &str,
+    catalogo: &CatalogoNombresGeo,
+) -> Option<(MapaTabuladoEntidad, bool, bool)> {
+    if filas.len() < 8 {
+        return None;
+    }
+
+    let mut tiene_tam_loc = false;
+    let mut es_hoja_municipal = false;
+    let mut col_label: Option<usize> = None;
+    let mut fila_inicio_datos: usize = 0;
+    let mut col_tot: Option<usize> = None;
+    let mut col_hom: Option<usize> = None;
+    let mut col_muj: Option<usize> = None;
+
+    let limite = filas.len().min(22);
+    for r in 0..limite {
+        let textos_r: Vec<String> = filas[r]
+            .iter()
+            .map(|c| normalizar_texto(&celda_a_texto(c)))
+            .collect();
+
+        for t in &textos_r {
+            if t.contains("tamano de localidad") || t.contains("tamano de la localidad") {
+                tiene_tam_loc = true;
+            }
+            if t.contains("por municipio") || t.contains("delegacion") {
+                es_hoja_municipal = true;
+            }
+        }
+
+        let no_vacias_r = textos_r.iter().filter(|t| !t.is_empty()).count();
+        let no_vacias_next = filas
+            .get(r + 1)
+            .map(|f| {
+                f.iter()
+                    .filter(|c| !normalizar_texto(&celda_a_texto(c)).is_empty())
+                    .count()
+            })
+            .unwrap_or(0);
+        if no_vacias_r < 2 && no_vacias_next < 2 {
+            continue;
+        }
+
+        let idx_lbl = textos_r.iter().position(|t| {
+            !t.is_empty()
+                && !t.contains("poblacion total por")
+                && (((t.contains("municipio")
+                    || t.contains("entidad")
+                    || t.contains("delegacion"))
+                    && (t.contains("edad") || t.contains("quinquenal")))
+                    || (t.contains("edad desplegada") && t.contains("quinquenal")))
+        });
+
+        let Some(c_l) = idx_lbl else {
+            continue;
+        };
+
+        if textos_r[c_l].contains("municipio") || textos_r[c_l].contains("delegacion") {
+            es_hoja_municipal = true;
+        }
+
+        let mut fin_hdr = r;
+        if let Some(f1) = filas.get(r + 1) {
+            if !es_fila_de_datos(f1, c_l) {
+                fin_hdr = r + 1;
+                if let Some(f2) = filas.get(r + 2) {
+                    if !es_fila_de_datos(f2, c_l) {
+                        fin_hdr = r + 2;
+                    }
+                }
+            }
+        }
+
+        let ncols = (r..=fin_hdr)
+            .map(|idx| filas[idx].len())
+            .max()
+            .unwrap_or(0);
+
+        let mut c_tot = None;
+        let mut c_hom = None;
+        let mut c_muj = None;
+
+        let mut padre_col: Vec<String> = vec![String::new(); ncols];
+        let mut ultimo_padre = String::new();
+        for c in 0..ncols {
+            let t = filas[r]
+                .get(c)
+                .map(|x| normalizar_texto(&celda_a_texto(x)))
+                .unwrap_or_default();
+            if !t.is_empty() {
+                ultimo_padre = t;
+            }
+            padre_col[c] = ultimo_padre.clone();
+        }
+
+        for c in (c_l + 1)..ncols {
+            let mut partes = vec![padre_col[c].clone()];
+            for idx in (r + 1)..=fin_hdr {
+                if let Some(cell) = filas[idx].get(c) {
+                    let t = normalizar_texto(&celda_a_texto(cell));
+                    if !t.is_empty() {
+                        partes.push(t);
+                    }
+                }
+            }
+            let comb = partes.join(" ");
+            if comb.contains('%')
+                || comb.contains("porcentaje")
+                || comb.contains("relativa")
+                || comb.contains("relativo")
+                || comb.contains("indice")
+                || comb.contains("mediana")
+                || comb.contains("relacion")
+            {
+                continue;
+            }
+
+            if c_tot.is_none()
+                && (comb.contains("poblacion total")
+                    || comb == "total"
+                    || comb.starts_with("total ")
+                    || comb.contains("total absoluto"))
+            {
+                c_tot = Some(c);
+            } else if c_hom.is_none() && comb.contains("hombres") {
+                c_hom = Some(c);
+            } else if c_muj.is_none() && comb.contains("mujeres") {
+                c_muj = Some(c);
+            }
+        }
+
+        col_label = Some(c_l);
+        col_tot = c_tot;
+        col_hom = c_hom;
+        col_muj = c_muj;
+        fila_inicio_datos = fin_hdr + 1;
+        break;
+    }
+
+    let Some(c_lbl) = col_label else {
+        return None;
+    };
+
+    let c_tot = col_tot.unwrap_or(c_lbl + 1);
+    let c_hom = col_hom.unwrap_or(c_tot + 1);
+    let c_muj = col_muj.unwrap_or(c_hom + 1);
+
+    let mut mapa: MapaTabuladoEntidad = HashMap::new();
+    let mut ent_actual = if cve_ent_esperada == "00" {
+        "00".to_string()
+    } else {
+        cve_ent_esperada.to_string()
+    };
+    let mut mun_actual = "000".to_string();
+    let mut entro_a_municipios = false;
+    let mut en_subbloque_tam_loc = false;
+
+    for row in filas.iter().skip(fila_inicio_datos) {
+        let txt = row.get(c_lbl).map(celda_a_texto).unwrap_or_default();
+        if txt.is_empty() {
+            continue;
+        }
+        let norm = normalizar_texto(&txt);
+        if norm.contains("fuente") || norm.contains("nota") || norm.contains("continua") {
+            continue;
+        }
+
+        if tiene_tam_loc
+            && (norm.contains("habitantes")
+                || norm.contains("localidades de")
+                || norm.contains("1 a 2 499")
+                || norm.contains("2 500 a"))
+        {
+            en_subbloque_tam_loc = true;
+            continue;
+        }
+
+        let val_tot_opt = row.get(c_tot).and_then(celda_a_numero);
+        let val_hom_opt = row.get(c_hom).and_then(celda_a_numero);
+        let val_muj_opt = row.get(c_muj).and_then(celda_a_numero);
+
+        if let Some(clave_grupo) = clasificar_grupo_edad(&txt) {
+            if en_subbloque_tam_loc && clave_grupo != "TOTAL" {
+                continue;
+            }
+            if clave_grupo == "TOTAL" {
+                en_subbloque_tam_loc = false;
+            }
+            let Some(val_tot) = val_tot_opt else {
+                continue;
+            };
+            let cvegeo = if ent_actual == "00" {
+                "00".to_string()
+            } else if mun_actual == "000" {
+                ent_actual.clone()
+            } else {
+                format!("{}{}", ent_actual, mun_actual)
+            };
+            let entry = mapa.entry(cvegeo).or_default();
+            if clave_grupo == "TOTAL" {
+                entry.entry("1002000001".to_string()).or_insert(val_tot);
+                if let Some(h) = val_hom_opt {
+                    entry.entry("1002000002".to_string()).or_insert(h);
+                }
+                if let Some(m) = val_muj_opt {
+                    entry.entry("1002000003".to_string()).or_insert(m);
+                }
+            } else {
+                entry.entry(clave_grupo.to_string()).or_insert(val_tot);
+            }
+            continue;
+        }
+
+        if es_etiqueta_edad_desplegada(&txt) {
+            continue;
+        }
+
+        let mut cambio_geo = false;
+
+        if norm.contains("estados unidos mexicanos") || norm.starts_with("00 ") {
+            ent_actual = "00".to_string();
+            mun_actual = "000".to_string();
+            en_subbloque_tam_loc = false;
+            cambio_geo = true;
+        } else if let Some(cl_mun) = extraer_clave_municipio(&txt, &ent_actual) {
+            if cl_mun == "000" {
+                mun_actual = "000".to_string();
+            } else {
+                mun_actual = cl_mun;
+                entro_a_municipios = true;
+            }
+            en_subbloque_tam_loc = false;
+            cambio_geo = true;
+        } else if let Some(cl_ent) = extraer_clave_entidad(&txt) {
+            ent_actual = cl_ent;
+            mun_actual = "000".to_string();
+            en_subbloque_tam_loc = false;
+            cambio_geo = true;
+        } else if !es_hoja_municipal {
+            if let Some(cl_ent) = catalogo.entidades.get(&norm) {
+                ent_actual = cl_ent.clone();
+                mun_actual = "000".to_string();
+                en_subbloque_tam_loc = false;
+                cambio_geo = true;
+            }
+        } else {
+            let es_nombre_estado = catalogo
+                .entidades
+                .get(&norm)
+                .map(|c| c == cve_ent_esperada)
+                .unwrap_or(false);
+
+            if es_nombre_estado && !entro_a_municipios && !mapa.contains_key(cve_ent_esperada) {
+                ent_actual = cve_ent_esperada.to_string();
+                mun_actual = "000".to_string();
+                en_subbloque_tam_loc = false;
+                cambio_geo = true;
+            } else if let Some(cl_mun) = catalogo.municipios.get(&norm) {
+                mun_actual = cl_mun.clone();
+                entro_a_municipios = true;
+                en_subbloque_tam_loc = false;
+                cambio_geo = true;
+            }
+        }
+
+        if cambio_geo {
+            if let Some(val_tot) = val_tot_opt {
+                let cvegeo = if ent_actual == "00" {
+                    "00".to_string()
+                } else if mun_actual == "000" {
+                    ent_actual.clone()
+                } else {
+                    format!("{}{}", ent_actual, mun_actual)
+                };
+                let entry = mapa.entry(cvegeo).or_default();
+                entry.entry("1002000001".to_string()).or_insert(val_tot);
+                if let Some(h) = val_hom_opt {
+                    entry.entry("1002000002".to_string()).or_insert(h);
+                }
+                if let Some(m) = val_muj_opt {
+                    entry.entry("1002000003".to_string()).or_insert(m);
+                }
+            }
+        }
+    }
+
+    if mapa.is_empty() {
+        None
+    } else {
+        let tiene_muns_reales = mapa.keys().any(|k| k.len() == 5);
+        Some((mapa, es_hoja_municipal || tiene_muns_reales, tiene_tam_loc))
+    }
+}
+
 fn parsear_excel_tabulado(
     bytes: &[u8],
     cve_ent_esperada: &str,
+    catalogo: &CatalogoNombresGeo,
 ) -> Result<MapaTabuladoEntidad, String> {
     let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes.to_vec()))
         .map_err(|e| format!("No se pudo abrir el Excel del INEGI: {}", e))?;
 
     let hojas = workbook.sheet_names();
-    let mut mejor_puntaje: usize = 0;
-    let mut mejor_mapa: Option<MapaTabuladoEntidad> = None;
+    let mut candidatas: Vec<(usize, MapaTabuladoEntidad)> = Vec::new();
 
     for nombre_hoja in hojas {
         let low = normalizar_texto(&nombre_hoja);
@@ -687,16 +1184,20 @@ fn parsear_excel_tabulado(
         };
         let filas: Vec<&[Data]> = range.rows().collect();
 
-        if let Some((mapa_hoja, tiene_mun, tiene_tam)) =
-            parsear_hoja_tabulado(&filas, cve_ent_esperada)
-        {
+        let resultado_hoja = parsear_hoja_columnas_separadas(&filas, cve_ent_esperada)
+            .or_else(|| parsear_hoja_columna_combinada(&filas, cve_ent_esperada, catalogo));
+
+        if let Some((mapa_hoja, tiene_mun, tiene_tam)) = resultado_hoja {
             let total_rangos: usize = mapa_hoja
                 .values()
                 .map(|m| m.keys().filter(|k| k.starts_with("RANGOS_EDAD:")).count())
                 .sum();
             let total_muns: usize = mapa_hoja.keys().filter(|k| k.len() == 5).count();
 
-            // Priorizar hojas con desglose municipal y rangos quinquenales completos (sin tamaño de localidad)
+            if total_rangos == 0 {
+                continue;
+            }
+
             let mut puntaje = total_rangos * 10 + total_muns * 1000;
             if tiene_mun && cve_ent_esperada != "00" {
                 puntaje += 5000;
@@ -705,16 +1206,106 @@ fn parsear_excel_tabulado(
                 puntaje += 500;
             }
 
-            if puntaje > mejor_puntaje && total_rangos > 0 {
-                mejor_puntaje = puntaje;
-                mejor_mapa = Some(mapa_hoja);
+            candidatas.push((puntaje, mapa_hoja));
+        }
+    }
+
+    if candidatas.is_empty() {
+        return Err("No se encontraron grupos quinquenales en el Excel.".into());
+    }
+
+    candidatas.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut mapa_final: MapaTabuladoEntidad = HashMap::new();
+    for (_, mapa_hoja) in candidatas {
+        for (geo, valores) in mapa_hoja {
+            let entry = mapa_final.entry(geo).or_default();
+            for (ind_id, val) in valores {
+                entry.entry(ind_id).or_insert(val);
             }
         }
     }
 
-    mejor_mapa.ok_or_else(|| {
-        "No se encontró ninguna hoja con grupos quinquenales de edad en el Excel del INEGI.".into()
-    })
+    Ok(mapa_final)
+}
+
+/// Abre tanto un Excel directo (.xlsx / .xls) como un ZIP que contenga archivos Excel dentro
+fn parsear_archivo_tabulado(
+    bytes: &[u8],
+    cve_ent_esperada: &str,
+    catalogo: &CatalogoNombresGeo,
+) -> Result<MapaTabuladoEntidad, String> {
+    if let Ok(m) = parsear_excel_tabulado(bytes, cve_ent_esperada, catalogo) {
+        return Ok(m);
+    }
+
+    if bytes.starts_with(b"PK\x03\x04") {
+        if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) {
+            let mut acumulado: MapaTabuladoEntidad = HashMap::new();
+            for i in 0..archive.len() {
+                let Ok(mut f) = archive.by_index(i) else {
+                    continue;
+                };
+                let nombre = f.name().to_lowercase();
+                if !nombre.ends_with(".xlsx") && !nombre.ends_with(".xls") {
+                    continue;
+                }
+                let mut inner = Vec::new();
+                if f.read_to_end(&mut inner).is_ok() {
+                    if let Ok(m) = parsear_excel_tabulado(&inner, cve_ent_esperada, catalogo) {
+                        for (geo, vals) in m {
+                            let e = acumulado.entry(geo).or_default();
+                            for (k, v) in vals {
+                                e.entry(k).or_insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+            if !acumulado.is_empty() {
+                return Ok(acumulado);
+            }
+        }
+    }
+
+    Err("Archivo tabulado sin tabla quinquenal reconocible.".into())
+}
+
+async fn descargar_excel_si_valido(
+    client: &reqwest::Client,
+    url: &str,
+    timeout_segs: u64,
+    ruta_tmp: &PathBuf,
+) -> Option<Vec<u8>> {
+    if let Ok(resp) = client
+        .get(url)
+        .timeout(Duration::from_secs(timeout_segs))
+        .send()
+        .await
+    {
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if status.is_success() && !ct.contains("text/html") {
+            if let Ok(b) = resp.bytes().await {
+                let vec_b = b.to_vec();
+                if es_archivo_excel_o_zip(&vec_b) {
+                    return Some(vec_b);
+                }
+            }
+        } else if status.as_u16() == 403 {
+            if let Some(vec_b) = intentar_curl_bytes(url, ruta_tmp) {
+                if es_archivo_excel_o_zip(&vec_b) {
+                    return Some(vec_b);
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn obtener_tabulado_estado(
@@ -732,13 +1323,16 @@ async fn obtener_tabulado_estado(
 
     let cache = CACHE_TABULADO.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some(m) = guard.get(&llave) {
-            return Some(m.clone());
+        if let Some(cached_opt) = guard.get(&llave) {
+            return cached_opt.clone();
         }
     }
 
     let urls = urls_tabulado_candidatas(&ent_key, periodo);
     if urls.is_empty() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(llave, None);
+        }
         return None;
     }
 
@@ -749,10 +1343,10 @@ async fn obtener_tabulado_estado(
     let _ = fs::create_dir_all(&cache_dir);
 
     let mut bytes_excel: Option<Vec<u8>> = None;
-    for ext in ["xlsx", "xls"] {
+    for ext in ["xlsx", "xls", "zip"] {
         let ruta_local = cache_dir.join(format!("cpv_{}_{}.{}", periodo, ent_key, ext));
         if let Ok(b) = fs::read(&ruta_local) {
-            if es_archivo_excel_valido(&b) {
+            if es_archivo_excel_o_zip(&b) {
                 bytes_excel = Some(b);
                 break;
             }
@@ -761,62 +1355,65 @@ async fn obtener_tabulado_estado(
 
     if bytes_excel.is_none() {
         let ruta_tmp = cache_dir.join(format!("cpv_{}_{}.tmp", periodo, ent_key));
-        for (url, ext) in urls {
-            if let Ok(resp) = client.get(&url).send().await {
-                let status = resp.status();
-                let ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_lowercase();
+        let timeout_probe = if periodo >= 2010 { 45 } else { 10 };
 
-                if status.is_success() && !ct.contains("text/html") {
-                    if let Ok(b) = resp.bytes().await {
-                        let vec_b = b.to_vec();
-                        if es_archivo_excel_valido(&vec_b) {
-                            let ruta_local =
-                                cache_dir.join(format!("cpv_{}_{}.{}", periodo, ent_key, ext));
-                            let _ = fs::write(&ruta_local, &vec_b);
-                            bytes_excel = Some(vec_b);
-                            break;
-                        }
-                    }
-                } else if status.as_u16() == 403 {
-                    if let Some(vec_b) = intentar_curl_archivo(&url, &ruta_tmp) {
-                        if es_archivo_excel_valido(&vec_b) {
-                            let ruta_local =
-                                cache_dir.join(format!("cpv_{}_{}.{}", periodo, ent_key, ext));
-                            let _ = fs::write(&ruta_local, &vec_b);
-                            bytes_excel = Some(vec_b);
-                            break;
-                        }
-                    }
-                }
+        for (url, ext) in urls {
+            if let Some(vec_b) =
+                descargar_excel_si_valido(client, &url, timeout_probe, &ruta_tmp).await
+            {
+                let ruta_local = cache_dir.join(format!("cpv_{}_{}.{}", periodo, ent_key, ext));
+                let _ = fs::write(&ruta_local, &vec_b);
+                bytes_excel = Some(vec_b);
+                break;
             }
         }
     }
 
-    let bytes = bytes_excel?;
-    let mapa = parsear_excel_tabulado(&bytes, &ent_key).ok()?;
+    let resultado = match bytes_excel {
+        Some(ref bytes) => {
+            let catalogo = cargar_catalogo_nombres_geo(db_path, &ent_key);
+            parsear_archivo_tabulado(bytes, &ent_key, &catalogo).ok()
+        }
+        None => None,
+    };
 
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(llave, mapa.clone());
+        guard.insert(llave, resultado.clone());
     }
 
-    Some(mapa)
+    resultado
 }
 
 // =============================================================================
-// RESPALDO BISE 2.0 (PARA 1990 / 2000 O CUALQUIER PERIODO SIN EXCEL TABULADO)
+// RESPALDO HISTÓRICO BISE 2.0 (CLIENTE LIMPIO + CLAVE CORTA Y LARGA 0700...)
 // =============================================================================
 
-fn normalizar_geo_bise(cvegeo: &str) -> &str {
+fn geos_bise_candidatas(cvegeo: &str) -> Vec<String> {
     let limpio = cvegeo.trim();
-    if limpio == "00" || limpio.is_empty() {
-        "0"
+    let preferir_largo = PREFERIR_GEO_LARGO_BISE.load(Ordering::Relaxed);
+
+    if limpio == "00" || limpio.is_empty() || limpio == "0" {
+        if preferir_largo {
+            vec!["0700".to_string(), "00".to_string(), "0".to_string()]
+        } else {
+            vec!["00".to_string(), "0".to_string(), "0700".to_string()]
+        }
+    } else if limpio.len() == 2 && limpio.is_ascii() {
+        let largo = format!("070000{}", limpio);
+        if preferir_largo {
+            vec![largo, limpio.to_string()]
+        } else {
+            vec![limpio.to_string(), largo]
+        }
+    } else if limpio.len() == 5 && limpio.is_ascii() {
+        let largo = format!("070000{}0{}", &limpio[0..2], &limpio[2..5]);
+        if preferir_largo {
+            vec![largo, limpio.to_string()]
+        } else {
+            vec![limpio.to_string(), largo]
+        }
     } else {
-        limpio
+        vec![limpio.to_string()]
     }
 }
 
@@ -826,7 +1423,11 @@ fn parsear_valor_obs(obs: &Value) -> Option<f64> {
         return Some(n);
     }
     if let Some(s) = v.as_str() {
-        return s.trim().replace(',', "").parse::<f64>().ok();
+        let limpio = s.trim().replace(',', "");
+        if limpio.is_empty() || limpio == "*" || limpio.eq_ignore_ascii_case("N/D") {
+            return None;
+        }
+        return limpio.parse::<f64>().ok();
     }
     None
 }
@@ -837,21 +1438,35 @@ fn parsear_anio_obs(obs: &Value) -> Option<i32> {
         return Some(n as i32);
     }
     if let Some(s) = tp.as_str() {
-        return s.trim().split('/').next().unwrap_or("").parse::<i32>().ok();
+        let digitos: String = s.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digitos.len() == 4 {
+            return digitos.parse::<i32>().ok();
+        }
     }
     None
 }
 
-fn absorber_json_bise(body: &str, destino_mapa: &mut MapaBiseGeo) -> usize {
-    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
-        return 0;
+/// Parsea el JSON de BISE 2.0 (limpiando BOM UTF-8) y devuelve `(series_cargadas, anios_vistos)`
+fn absorber_json_bise(body: &str, destino_mapa: &mut MapaBiseGeo) -> (usize, BTreeSet<i32>) {
+    let limpio = body.trim_start_matches('\u{FEFF}').trim();
+    let Ok(parsed) = serde_json::from_str::<Value>(limpio) else {
+        return (0, BTreeSet::new());
     };
-    let mut cargadas = 0;
-    if let Some(series_arr) = parsed.get("Series").and_then(|s| s.as_array()) {
+
+    let mut cargadas = 0usize;
+    let mut anios_vistos = BTreeSet::new();
+
+    let series_opt = parsed
+        .get("Series")
+        .or_else(|| parsed.get("series"))
+        .and_then(|s| s.as_array());
+
+    if let Some(series_arr) = series_opt {
         for serie in series_arr {
             let ind_id = serie
                 .get("INDICADOR")
                 .or_else(|| serie.get("INDICATOR"))
+                .or_else(|| serie.get("indicator"))
                 .and_then(|i| {
                     i.as_str()
                         .map(|s| s.to_string())
@@ -864,78 +1479,167 @@ fn absorber_json_bise(body: &str, destino_mapa: &mut MapaBiseGeo) -> usize {
             if ind_id.is_empty() {
                 continue;
             }
-            if let Some(obs_arr) = serie.get("OBSERVATIONS").and_then(|o| o.as_array()) {
-                let mut vec_obs = Vec::new();
+
+            let obs_opt = serie
+                .get("OBSERVATIONS")
+                .or_else(|| serie.get("observations"))
+                .and_then(|o| o.as_array());
+
+            if let Some(obs_arr) = obs_opt {
+                let mut por_anio: HashMap<i32, f64> = HashMap::new();
+                if let Some(prev) = destino_mapa.get(&ind_id) {
+                    for &(a, v) in prev {
+                        por_anio.insert(a, v);
+                    }
+                }
+
+                let mut nuevas = 0;
                 for obs in obs_arr {
                     if let Some(anio) = parsear_anio_obs(obs) {
+                        anios_vistos.insert(anio);
                         if anio % 10 != 5 {
                             if let Some(val) = parsear_valor_obs(obs) {
-                                vec_obs.push((anio, val));
+                                por_anio.insert(anio, val);
+                                nuevas += 1;
                             }
                         }
                     }
                 }
-                if !vec_obs.is_empty() {
+
+                if nuevas > 0 {
+                    let mut vec_obs: Vec<(i32, f64)> = por_anio.into_iter().collect();
+                    vec_obs.sort_by_key(|(a, _)| *a);
                     destino_mapa.insert(ind_id, vec_obs);
                     cargadas += 1;
                 }
             }
         }
     }
-    cargadas
+
+    (cargadas, anios_vistos)
 }
 
-async fn consultar_chunk_bise(
-    client: &reqwest::Client,
+/// Consulta BISE 2.0 usando el cliente limpio y probando tanto la clave corta (`01`/`01001`)
+/// como la clave larga oficial (`07000001`/`070000010001`).
+/// Devuelve `(series_cargadas, respuesta_http_200_valida, anios_vistos)`.
+async fn consultar_chunk_bise_historico(
+    client_bise: &reqwest::Client,
     ids: &[&str],
-    geo_bise: &str,
+    cvegeo: &str,
     token: &str,
+    requiere_historico: bool,
+    ruta_tmp: &PathBuf,
     mapa: &mut MapaBiseGeo,
-) -> Result<usize, String> {
+) -> Result<(usize, bool, BTreeSet<i32>), String> {
     let ids_csv = ids.join(",");
-    for solo_reciente in ["false", "true"] {
-        let url = format!(
-            "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/{}/BISE/2.0/{}?type=json",
-            ids_csv, geo_bise, solo_reciente, token
-        );
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            if resp.status().as_u16() == 401 {
-                return Err("Token BISE inválido o no autorizado (HTTP 401).".into());
-            }
-            if resp.status().is_success() {
-                if let Ok(body) = resp.text().await {
-                    let n = absorber_json_bise(&body, mapa);
-                    if n > 0 {
-                        return Ok(n);
+    let modos: &[&str] = if requiere_historico {
+        &["false"]
+    } else {
+        &["false", "true"]
+    };
+
+    let mut ultimo_estado = String::new();
+    let mut todos_anios = BTreeSet::new();
+
+    for geo_bise in geos_bise_candidatas(cvegeo) {
+        for &solo_reciente in modos {
+            let url = format!(
+                "https://www.inegi.org.mx/app/api/indicadores/desarrolladores/jsonxml/INDICATOR/{}/es/{}/{}/BISE/2.0/{}?type=json",
+                ids_csv, geo_bise, solo_reciente, token
+            );
+
+            for intento in 0..2 {
+                match client_bise.get(&url).send().await {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if code == 401 {
+                            return Err("Token BISE inválido o no autorizado (HTTP 401).".into());
+                        }
+                        if code == 429 || code >= 500 {
+                            ultimo_estado = format!("HTTP {} en geo {}", code, geo_bise);
+                            if intento == 0 {
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        if code == 403 {
+                            if let Some(bytes_curl) = intentar_curl_bytes(&url, ruta_tmp) {
+                                let txt = String::from_utf8_lossy(&bytes_curl);
+                                let (n, anios) = absorber_json_bise(&txt, mapa);
+                                todos_anios.extend(anios);
+                                if n > 0 {
+                                    if geo_bise.starts_with("0700") {
+                                        PREFERIR_GEO_LARGO_BISE.store(true, Ordering::Relaxed);
+                                    }
+                                    return Ok((n, true, todos_anios));
+                                }
+                            }
+                            ultimo_estado = format!("HTTP 403 en geo {}", geo_bise);
+                            break;
+                        }
+                        if resp.status().is_success() {
+                            if let Ok(body) = resp.text().await {
+                                let (n, anios) = absorber_json_bise(&body, mapa);
+                                todos_anios.extend(anios);
+                                if n > 0 {
+                                    if geo_bise.starts_with("0700") {
+                                        PREFERIR_GEO_LARGO_BISE.store(true, Ordering::Relaxed);
+                                    }
+                                    return Ok((n, true, todos_anios));
+                                }
+                                let snippet: String = body
+                                    .trim_start_matches('\u{FEFF}')
+                                    .trim()
+                                    .chars()
+                                    .take(90)
+                                    .collect();
+                                ultimo_estado = format!(
+                                    "HTTP 200 sin series en geo {} ({})",
+                                    geo_bise, snippet
+                                );
+                            }
+                            break;
+                        } else {
+                            ultimo_estado = format!("HTTP {} en geo {}", code, geo_bise);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        ultimo_estado = format!("Red ({}) en geo {}", e, geo_bise);
+                        if intento == 0 {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            continue;
+                        }
+                        break;
                     }
                 }
             }
         }
     }
-    Ok(0)
+
+    if !ultimo_estado.is_empty() {
+        registrar_diagnostico(format!(
+            "BISE {} ({}): {}",
+            cvegeo,
+            ids.first().copied().unwrap_or(""),
+            ultimo_estado
+        ));
+    }
+
+    Ok((0, false, todos_anios))
 }
 
-async fn consultar_bise_rapido(
+async fn consultar_bise_historico(
     db_path: &PathBuf,
-    client: &reqwest::Client,
+    client_bise: &reqwest::Client,
     cvegeo: &str,
     ids_bise: &[String],
+    periodos_faltantes: &HashSet<i32>,
     token: &str,
 ) -> Result<MapaBiseGeo, String> {
     let llave = cvegeo.trim().to_string();
-    let cache = CACHE_BISE_GEO.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(m) = guard.get(&llave) {
-            if ids_bise.iter().all(|id| m.contains_key(id)) {
-                return Ok(m.clone());
-            }
-        }
-    }
+    let requiere_historico = periodos_faltantes.iter().any(|&p| p < 2020);
 
     let cache_dir = db_path
         .parent()
@@ -943,32 +1647,129 @@ async fn consultar_bise_rapido(
         .join("cache_cpv_bise");
     let _ = fs::create_dir_all(&cache_dir);
     let ruta_json = cache_dir.join(format!("geo_{}.json", llave));
+    let ruta_tmp = cache_dir.join(format!("geo_{}.tmp", llave));
 
-    let mut mapa: MapaBiseGeo = fs::read_to_string(&ruta_json)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let cache = CACHE_BISE_GEO.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut mapa: MapaBiseGeo = if let Ok(guard) = cache.lock() {
+        guard.get(&llave).cloned().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
-    let faltantes: Vec<&str> = ids_bise
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|id| !mapa.contains_key(*id))
-        .collect();
+    if mapa.is_empty() {
+        if let Ok(txt) = fs::read_to_string(&ruta_json) {
+            if let Ok(m_disco) = serde_json::from_str::<MapaBiseGeo>(&txt) {
+                mapa = m_disco;
+            }
+        }
+    }
+
+    let consultados = CONSULTADOS_HISTORICO_OK.get_or_init(|| Mutex::new(HashSet::new()));
+
+    let mut faltantes: Vec<&str> = Vec::new();
+    for id in ids_bise {
+        let ya_consultado_ok = consultados
+            .lock()
+            .map(|g| g.contains(&(llave.clone(), id.clone())))
+            .unwrap_or(false);
+
+        let cubre_todos_periodos = mapa
+            .get(id)
+            .map(|serie| {
+                periodos_faltantes
+                    .iter()
+                    .all(|per| serie.iter().any(|(a, _)| a == per))
+            })
+            .unwrap_or(false);
+
+        if !cubre_todos_periodos && !ya_consultado_ok {
+            faltantes.push(id.as_str());
+        }
+    }
 
     if !faltantes.is_empty() {
-        let geo_bise = normalizar_geo_bise(&llave);
-        for chunk in faltantes.chunks(8) {
-            let cargadas = consultar_chunk_bise(client, chunk, geo_bise, token, &mut mapa).await?;
-            if cargadas == 0 && chunk.len() > 1 {
+        let mut hubo_nuevos = false;
+        let mut anios_reportados = BTreeSet::new();
+
+        for chunk in faltantes.chunks(5) {
+            let (cargadas, ok_200, anios) = consultar_chunk_bise_historico(
+                client_bise,
+                chunk,
+                &llave,
+                token,
+                requiere_historico,
+                &ruta_tmp,
+                &mut mapa,
+            )
+            .await?;
+
+            anios_reportados.extend(anios);
+            if cargadas > 0 {
+                hubo_nuevos = true;
+            }
+
+            if ok_200 && cargadas == chunk.len() {
+                if let Ok(mut g) = consultados.lock() {
+                    for &id in chunk {
+                        g.insert((llave.clone(), id.to_string()));
+                    }
+                }
+                continue;
+            }
+
+            // Respaldo individual para los indicadores que no vinieron en el lote
+            if chunk.len() > 1 {
                 for &single_id in chunk {
-                    let _ =
-                        consultar_chunk_bise(client, &[single_id], geo_bise, token, &mut mapa)
-                            .await?;
+                    let ya_cubre = mapa
+                        .get(single_id)
+                        .map(|serie| {
+                            periodos_faltantes
+                                .iter()
+                                .all(|per| serie.iter().any(|(a, _)| a == per))
+                        })
+                        .unwrap_or(false);
+                    if ya_cubre {
+                        continue;
+                    }
+
+                    let (n_ind, ok_ind, anios_ind) = consultar_chunk_bise_historico(
+                        client_bise,
+                        &[single_id],
+                        &llave,
+                        token,
+                        requiere_historico,
+                        &ruta_tmp,
+                        &mut mapa,
+                    )
+                    .await?;
+
+                    anios_reportados.extend(anios_ind);
+                    if n_ind > 0 {
+                        hubo_nuevos = true;
+                    }
+                    if ok_ind {
+                        if let Ok(mut g) = consultados.lock() {
+                            g.insert((llave.clone(), single_id.to_string()));
+                        }
+                    }
                 }
             }
         }
 
-        if !mapa.is_empty() {
+        // Si BISE respondió OK pero no tenía los años solicitados, dejar evidencia clara
+        let encontro_algun_pedido = periodos_faltantes
+            .iter()
+            .any(|p| anios_reportados.contains(p));
+        if !anios_reportados.is_empty() && !encontro_algun_pedido {
+            let lista_anios: Vec<String> = anios_reportados.iter().map(|a| a.to_string()).collect();
+            registrar_diagnostico(format!(
+                "BISE en {} solo devolvió años [{}]",
+                llave,
+                lista_anios.join(", ")
+            ));
+        }
+
+        if hubo_nuevos && !mapa.is_empty() {
             if let Ok(txt) = serde_json::to_string(&mapa) {
                 let _ = fs::write(&ruta_json, txt);
             }
@@ -983,14 +1784,15 @@ async fn consultar_bise_rapido(
 }
 
 // =============================================================================
-// PRECARGA ÚNICA Y DESCARGA EN LOTE POR DESTINO
+// PRECARGA ÚNICA Y DESCARGA EN LOTE POR DESTINO (1990, 2000, 2010 Y 2020)
 // =============================================================================
 
 pub async fn precargar_cpv_para_solicitud(
     db_path: &PathBuf,
     solicitud: &SolicitudDescargaCPV,
 ) -> Result<(), String> {
-    let client = construir_cliente_cpv()?;
+    limpiar_diagnostico_cpv();
+    let client_archivos = construir_cliente_archivos()?;
 
     let mut entidades_unicas: Vec<String> = solicitud
         .destinos
@@ -1008,8 +1810,8 @@ pub async fn precargar_cpv_para_solicitud(
 
     for ent in &entidades_unicas {
         for &per in &solicitud.periodos_filtro {
-            if per == 2020 || per == 2010 {
-                let _ = obtener_tabulado_estado(db_path, &client, ent, per).await;
+            if matches!(per, 2020 | 2010 | 2000 | 1990) {
+                let _ = obtener_tabulado_estado(db_path, &client_archivos, ent, per).await;
             }
         }
     }
@@ -1027,14 +1829,13 @@ pub async fn descargar_lote_cpv_por_destino(
         return Ok(Vec::new());
     }
 
-    let client = construir_cliente_cpv()?;
+    let client_archivos = construir_cliente_archivos()?;
     let ent_key = if destino.cvegeo == "00" || destino.cve_ent.trim().is_empty() {
         "00"
     } else {
         destino.cve_ent.trim()
     };
 
-    // Expandir únicamente los indicadores exactamente solicitados usando el prefijo moderno RANGOS_EDAD:<id>
     let mut pedidos: Vec<(String, String, String)> = Vec::new();
     let mut vistos = HashSet::new();
 
@@ -1060,7 +1861,11 @@ pub async fn descargar_lote_cpv_por_destino(
             if !r_limpio.is_empty() {
                 let id_comp = format!("RANGOS_EDAD:{}", r_limpio);
                 if vistos.insert(id_comp.clone()) {
-                    pedidos.push((id_comp, r_limpio.to_string(), nombre_oficial_rango(r_limpio)));
+                    pedidos.push((
+                        id_comp,
+                        r_limpio.to_string(),
+                        nombre_oficial_rango(r_limpio),
+                    ));
                 }
             }
         } else if !id.is_empty() && vistos.insert(id.to_string()) {
@@ -1071,12 +1876,13 @@ pub async fn descargar_lote_cpv_por_destino(
     let mut salida_mapa: HashMap<(String, i32), RegistroCPV> = HashMap::new();
     let mut periodos_faltantes: HashSet<i32> = HashSet::new();
 
-    // 1. Lectura instantánea desde Tabulados Oficiales en caché (2020 y 2010)
+    // 1. Lectura directa desde los Tabulados Oficiales Excel en caché (1990, 2000, 2010 y 2020)
     for &per in periodos_filtro {
-        let mut completo_este_anio = false;
-        if let Some(mapa_tab) = obtener_tabulado_estado(db_path, &client, ent_key, per).await {
+        let mut encontrados = 0usize;
+        if let Some(mapa_tab) =
+            obtener_tabulado_estado(db_path, &client_archivos, ent_key, per).await
+        {
             if let Some(mapa_geo) = mapa_tab.get(&destino.cvegeo) {
-                let mut encontrados = 0usize;
                 for (id_guardado, _, desc) in &pedidos {
                     if let Some(&val) = mapa_geo.get(id_guardado) {
                         salida_mapa.insert(
@@ -1095,42 +1901,64 @@ pub async fn descargar_lote_cpv_por_destino(
                         encontrados += 1;
                     }
                 }
-                if encontrados > 0 {
-                    completo_este_anio = true;
-                }
             }
         }
 
-        if !completo_este_anio {
+        if encontrados < pedidos.len() {
             periodos_faltantes.insert(per);
         }
     }
 
-    // 2. Respaldo BISE 2.0 únicamente para años sin tabulado (1990, 2000) o si faltó algún dato
+    // 2. Respaldo histórico BISE 2.0 con cliente limpio solo para años/indicadores faltantes
     if !periodos_faltantes.is_empty() {
-        if let Ok(token) = obtener_token_inegi(db_path) {
-            let ids_bise: Vec<String> = pedidos.iter().map(|(_, b, _)| b.clone()).collect();
-            let mapa_bise =
-                consultar_bise_rapido(db_path, &client, &destino.cvegeo, &ids_bise, &token).await?;
+        let ids_faltantes: Vec<String> = pedidos
+            .iter()
+            .filter(|(id_g, _, _)| {
+                periodos_faltantes
+                    .iter()
+                    .any(|per| !salida_mapa.contains_key(&(id_g.clone(), *per)))
+            })
+            .map(|(_, id_b, _)| id_b.clone())
+            .collect();
 
-            for (id_guardado, id_bise, desc) in &pedidos {
-                if let Some(serie) = mapa_bise.get(id_bise) {
-                    for &(anio, val) in serie {
-                        if periodos_faltantes.contains(&anio) {
-                            salida_mapa.insert(
-                                (id_guardado.clone(), anio),
-                                RegistroCPV {
-                                    cvegeo: destino.cvegeo.clone(),
-                                    cve_ent: destino.cve_ent.clone(),
-                                    cve_mun: destino.cve_mun.clone(),
-                                    nomgeo: destino.nomgeo.clone(),
-                                    indicador_id: id_guardado.clone(),
-                                    indicador_nombre: desc.clone(),
-                                    periodo: anio,
-                                    valor: val,
-                                },
-                            );
+        if !ids_faltantes.is_empty() {
+            match obtener_token_inegi(db_path) {
+                Ok(token) => {
+                    let client_bise = construir_cliente_bise()?;
+                    let mapa_bise = consultar_bise_historico(
+                        db_path,
+                        &client_bise,
+                        &destino.cvegeo,
+                        &ids_faltantes,
+                        &periodos_faltantes,
+                        &token,
+                    )
+                    .await?;
+
+                    for (id_guardado, id_bise, desc) in &pedidos {
+                        if let Some(serie) = mapa_bise.get(id_bise) {
+                            for &(anio, val) in serie {
+                                if periodos_faltantes.contains(&anio) {
+                                    salida_mapa
+                                        .entry((id_guardado.clone(), anio))
+                                        .or_insert_with(|| RegistroCPV {
+                                            cvegeo: destino.cvegeo.clone(),
+                                            cve_ent: destino.cve_ent.clone(),
+                                            cve_mun: destino.cve_mun.clone(),
+                                            nomgeo: destino.nomgeo.clone(),
+                                            indicador_id: id_guardado.clone(),
+                                            indicador_nombre: desc.clone(),
+                                            periodo: anio,
+                                            valor: val,
+                                        });
+                                }
+                            }
                         }
+                    }
+                }
+                Err(err_tok) => {
+                    if salida_mapa.is_empty() {
+                        return Err(err_tok);
                     }
                 }
             }
