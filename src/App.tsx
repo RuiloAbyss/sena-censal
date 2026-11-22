@@ -26,13 +26,12 @@ export default function App() {
   const [cveEntActiva, setCveEntActiva] = useState<string>("00");
   const [municipiosEstado, setMunicipiosEstado] = useState<MunicipioGeo[]>([]);
 
-  // POR DEFAULT: Todos los municipios marcados y sin desplegar la lista solapada
+  // Filtros municipales (usados en Consulta)
   const [todosLosMunicipios, setTodosLosMunicipios] = useState<boolean>(true);
   const [incluirTotalEstatal, setIncluirTotalEstatal] = useState<boolean>(true);
   const [municipiosManuales, setMunicipiosManuales] = useState<string[]>([]);
   const [busquedaMun, setBusquedaMun] = useState<string>("");
 
-  // Contador reactivo que se incrementa cada vez que SQLite confirma una descarga o limpieza
   const [versionDatos, setVersionDatos] = useState<number>(0);
 
   const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
@@ -123,7 +122,15 @@ export default function App() {
     await invoke("sincronizar_catalogo_geo_inegi");
   }
 
-  // Lista de destinos geográficos compartida entre Descarga y Consulta
+  const nomEntActiva = useMemo(() => {
+    if (cveEntActiva === "00") return "Total Nacional (México)";
+    return (
+      entidades.find((e) => e.cve_ent === cveEntActiva)?.nomgeo ||
+      `Entidad ${cveEntActiva}`
+    );
+  }, [cveEntActiva, entidades]);
+
+  // Destinos filtrados para la vista de Consulta
   const destinosResueltos: DestinoGeo[] = useMemo(() => {
     if (cveEntActiva === "00") {
       return [
@@ -254,14 +261,15 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-6 overflow-y-auto space-y-5">
-          {/* El Filtro de Ámbito Geográfico y Fuente es COMPARTIDO entre Descargar y Consultar */}
           {(vistaActiva === "DESCARGAR" || vistaActiva === "CONSULTA") && (
             <>
               <div className="bg-[#111726] border border-slate-800 rounded-lg p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[280px]">
                     <label className="text-xs font-bold uppercase tracking-wider text-slate-300 shrink-0">
-                      Ámbito Geográfico:
+                      {vistaActiva === "DESCARGAR"
+                        ? "Entidad a Descargar:"
+                        : "Ámbito Geográfico:"}
                     </label>
                     <select
                       value={cveEntActiva}
@@ -276,7 +284,14 @@ export default function App() {
                       ))}
                     </select>
 
-                    {cveEntActiva !== "00" && (
+                    {vistaActiva === "DESCARGAR" && (
+                      <span className="text-xs text-emerald-300 font-mono bg-emerald-950/30 border border-emerald-500/30 px-3 py-1.5 rounded-lg">
+                        Descarga completa: estado + todos sus municipios + todos
+                        los indicadores
+                      </span>
+                    )}
+
+                    {vistaActiva === "CONSULTA" && cveEntActiva !== "00" && (
                       <div className="flex flex-wrap items-center gap-4 ml-2">
                         <label className="flex items-center gap-2 text-xs text-emerald-300 font-medium cursor-pointer bg-emerald-950/30 border border-emerald-500/30 px-3 py-1.5 rounded-lg">
                           <input
@@ -308,71 +323,75 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="text-xs font-mono text-slate-400">
-                    Locaciones filtradas:{" "}
-                    <strong className="text-emerald-400">
-                      {destinosResueltos.length}
-                    </strong>
-                  </div>
+                  {vistaActiva === "CONSULTA" && (
+                    <div className="text-xs font-mono text-slate-400">
+                      Locaciones filtradas:{" "}
+                      <strong className="text-emerald-400">
+                        {destinosResueltos.length}
+                      </strong>
+                    </div>
+                  )}
                 </div>
 
-                {cveEntActiva !== "00" && !todosLosMunicipios && (
-                  <div className="pt-3 border-t border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <input
-                        type="text"
-                        value={busquedaMun}
-                        onChange={(e) => setBusquedaMun(e.target.value)}
-                        placeholder="Buscar municipio por nombre o clave (ej. 14039 Guadalajara)..."
-                        className="flex-1 bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-slate-100"
-                      />
-                      <button
-                        onClick={() =>
-                          setMunicipiosManuales(
-                            municipiosEstado.map((m) => m.cvegeo)
-                          )
-                        }
-                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
-                      >
-                        Marcar todos
-                      </button>
-                      <button
-                        onClick={() => setMunicipiosManuales([])}
-                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
-                      >
-                        Limpiar selección
-                      </button>
-                    </div>
+                {vistaActiva === "CONSULTA" &&
+                  cveEntActiva !== "00" &&
+                  !todosLosMunicipios && (
+                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <input
+                          type="text"
+                          value={busquedaMun}
+                          onChange={(e) => setBusquedaMun(e.target.value)}
+                          placeholder="Buscar municipio por nombre o clave (ej. 14039 Guadalajara)..."
+                          className="flex-1 bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-slate-100"
+                        />
+                        <button
+                          onClick={() =>
+                            setMunicipiosManuales(
+                              municipiosEstado.map((m) => m.cvegeo)
+                            )
+                          }
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-200"
+                        >
+                          Marcar todos
+                        </button>
+                        <button
+                          onClick={() => setMunicipiosManuales([])}
+                          className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300"
+                        >
+                          Limpiar selección
+                        </button>
+                      </div>
 
-                    <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-1.5 p-1 bg-[#0B0F17] rounded border border-slate-800">
-                      {municipiosFiltradosBusqueda.map((m) => {
-                        const sel = municipiosManuales.includes(m.cvegeo);
-                        return (
-                          <label
-                            key={m.cvegeo}
-                            className={`flex items-center gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer truncate border ${
-                              sel
-                                ? "bg-emerald-950/30 border-emerald-500/40 text-white"
-                                : "border-transparent text-slate-400 hover:bg-slate-900"
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={sel}
-                              onChange={() => toggleMunicipioManual(m.cvegeo)}
-                            />
-                            <span className="font-mono text-[10px] text-emerald-400">
-                              {m.cve_mun}
-                            </span>
-                            <span className="truncate" title={m.nomgeo}>
-                              {m.nomgeo}
-                            </span>
-                          </label>
-                        );
-                      })}
+                      <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-1.5 p-1 bg-[#0B0F17] rounded border border-slate-800">
+                        {municipiosFiltradosBusqueda.map((m) => {
+                          const sel = municipiosManuales.includes(m.cvegeo);
+                          return (
+                            <label
+                              key={m.cvegeo}
+                              className={`flex items-center gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer truncate border ${
+                                sel
+                                  ? "bg-emerald-950/30 border-emerald-500/40 text-white"
+                                  : "border-transparent text-slate-400 hover:bg-slate-900"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={sel}
+                                onChange={() => toggleMunicipioManual(m.cvegeo)}
+                              />
+                              <span className="font-mono text-[10px] text-emerald-400">
+                                {m.cve_mun}
+                              </span>
+                              <span className="truncate" title={m.nomgeo}>
+                                {m.nomgeo}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  )}
               </div>
 
               {/* Pestañas de Tabla / Fuente: CPV vs SAIC */}
@@ -404,13 +423,15 @@ export default function App() {
           {vistaActiva === "DESCARGAR" ? (
             fuenteActiva === "CPV" ? (
               <CpvModule
-                destinos={destinosResueltos}
+                cveEnt={cveEntActiva}
+                nomEnt={nomEntActiva}
                 setLlavesCpv={setLlavesCpv}
                 onAbrirHud={() => setHudAbierto(true)}
               />
             ) : (
               <SaicModule
-                destinos={destinosResueltos}
+                cveEnt={cveEntActiva}
+                nomEnt={nomEntActiva}
                 setLlavesSaic={setLlavesSaic}
                 onAbrirHud={() => setHudAbierto(true)}
               />

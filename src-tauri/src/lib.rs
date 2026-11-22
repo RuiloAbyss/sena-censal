@@ -7,7 +7,7 @@ pub mod geo;
 pub mod saic;
 
 use analisis::{OpcionesAnalisis, ResultadoAnalisisCAGR, SolicitudAnalisisCAGR};
-use cpv::SolicitudDescargaCPV;
+use cpv::{PasoDepuracion, SolicitudDescargaCPV};
 use db::{
     EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
     RegistroCPV, RegistroSAIC, ResultadoConsultaAnalitica, ResumenBD,
@@ -15,6 +15,7 @@ use db::{
 use export_excel::{RespuestaExportacionExcel, SolicitudExportarAnalisisExcel};
 use saic::SolicitudDescargaSAIC;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,7 +125,7 @@ async fn sincronizar_catalogo_scian_periodo(
         registros_procesados: 0,
         total_registros: 0,
         mensaje: format!(
-            "Descargando clasificador oficial 31-33 del periodo {}...",
+            "Cargando clasificador oficial 31-33 del periodo {}...",
             periodo
         ),
     };
@@ -279,105 +280,101 @@ async fn encolar_descarga_cpv(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
+    if solicitud.periodos.is_empty() {
+        return Err("Selecciona al menos un año censal CPV.".into());
+    }
+
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-    let total_destinos = solicitud.destinos.len().max(1);
+    let total_periodos = solicitud.periodos.len().max(1);
 
     let tarea = TareaCola {
         id,
         fuente: "CPV".into(),
         titulo: format!(
-            "Descarga Masiva CPV ({} ind. × {} años)",
-            solicitud.indicadores.len(),
-            solicitud.periodos_filtro.len()
+            "CPV Completo — {} ({} año(s))",
+            solicitud.nom_ent,
+            solicitud.periodos.len()
         ),
-        detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
+        detalle_geo: format!("Entidad {} • Archivo oficial INEGI", solicitud.cve_ent),
         fase: "DESCARGANDO".into(),
         progreso_descarga: 2,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Descargando tabulados estatales oficiales del INEGI...".into(),
+        mensaje: "Iniciando pipeline de descarga y depuración CPV...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
     let tareas_arc = Arc::clone(&state.tareas);
     let db_path = state.db_path.clone();
+    let _ = app.emit("pipeline:debug_reset", "CPV");
     emitir_hud(&app, &db_path, &tareas_arc);
 
     tokio::spawn(async move {
-        if let Err(err_pre) = cpv::precargar_cpv_para_solicitud(&db_path, &solicitud).await {
+        let mut recolectados: Vec<RegistroCPV> = Vec::new();
+        let mut periodos_ok: BTreeSet<i32> = BTreeSet::new();
+        let mut errores_periodos: Vec<String> = Vec::new();
+
+        let mut periodos_unicos = solicitud.periodos.clone();
+        periodos_unicos.sort();
+        periodos_unicos.dedup();
+
+        for (idx, per) in periodos_unicos.iter().enumerate() {
+            let periodo_actual = *per;
+            let pct_ini = ((idx as f64 / total_periodos as f64) * 100.0) as u8;
             mod_tarea(&tareas_arc, id, |t| {
-                t.fase = "ERROR".into();
-                t.progreso_insercion = 0;
-                t.registros_procesados = 0;
-                t.mensaje = format!("Error en precarga CPV: {}", err_pre);
+                t.progreso_descarga = pct_ini.max(5);
+                t.mensaje = format!(
+                    "Procesando CPV {} de {} ({}/{})...",
+                    periodo_actual,
+                    solicitud.nom_ent,
+                    idx + 1,
+                    total_periodos
+                );
             });
             emitir_hud(&app, &db_path, &tareas_arc);
-            return;
-        }
 
-        let mut recolectados: Vec<RegistroCPV> = Vec::new();
-        let mut completados = 0usize;
+            let app_step = app.clone();
+            let emitir_paso = move |paso_num: u8, nombre: &str, estado: &str, detalle: String| {
+                let _ = app_step.emit(
+                    "pipeline:debug_step",
+                    PasoDepuracion {
+                        fuente: "CPV".to_string(),
+                        periodo: periodo_actual,
+                        paso_num,
+                        nombre: nombre.to_string(),
+                        estado: estado.to_string(),
+                        detalle,
+                    },
+                );
+            };
 
-        for chunk in solicitud.destinos.chunks(4) {
-            let mut handles = Vec::with_capacity(chunk.len());
-            for dest in chunk {
-                let db_p = db_path.clone();
-                let d_clone = dest.clone();
-                let inds_clone = solicitud.indicadores.clone();
-                let pers_clone = solicitud.periodos_filtro.clone();
-                handles.push(tokio::spawn(async move {
-                    let res = cpv::descargar_lote_cpv_por_destino(
-                        &db_p,
-                        &d_clone,
-                        &inds_clone,
-                        &pers_clone,
-                    )
-                    .await;
-                    (d_clone.nomgeo, res)
-                }));
-            }
-
-            let mut ultimo_nombre = String::new();
-            for handle in handles {
-                match handle.await {
-                    Ok((nom, Ok(mut filas))) => {
-                        ultimo_nombre = nom;
-                        completados += 1;
-                        recolectados.append(&mut filas);
-                    }
-                    Ok((_, Err(error_grave))) => {
-                        mod_tarea(&tareas_arc, id, |t| {
-                            t.fase = "ERROR".into();
-                            t.progreso_insercion = 0;
-                            t.registros_procesados = 0;
-                            t.mensaje = format!(
-                                "Consulta abortada (Rollback aplicado, 0 guardados): {}",
-                                error_grave
-                            );
-                        });
-                        emitir_hud(&app, &db_path, &tareas_arc);
-                        return;
-                    }
-                    Err(join_err) => {
-                        mod_tarea(&tareas_arc, id, |t| {
-                            t.fase = "ERROR".into();
-                            t.mensaje = format!("Error interno en hilo CPV: {}", join_err);
-                        });
-                        emitir_hud(&app, &db_path, &tareas_arc);
-                        return;
-                    }
+            match cpv::descargar_cpv_estado_por_periodo(
+                &db_path,
+                &solicitud.cve_ent,
+                &solicitud.nom_ent,
+                periodo_actual,
+                solicitud.forzar_redescarga,
+                &emitir_paso,
+            )
+            .await
+            {
+                Ok(mut filas) => {
+                    periodos_ok.insert(periodo_actual);
+                    recolectados.append(&mut filas);
+                }
+                Err(err) => {
+                    errores_periodos.push(format!("CPV {}: {}", periodo_actual, err));
                 }
             }
 
-            let pct = ((completados as f64 / total_destinos as f64) * 100.0) as u8;
+            let pct = (((idx + 1) as f64 / total_periodos as f64) * 100.0) as u8;
             mod_tarea(&tareas_arc, id, |t| {
                 t.progreso_descarga = pct;
                 t.mensaje = format!(
-                    "Procesadas {}/{} locaciones (última: {}) • {} registros listos",
-                    completados,
-                    total_destinos,
-                    ultimo_nombre,
+                    "Procesados {}/{} archivos CPV • {} registros listos",
+                    idx + 1,
+                    total_periodos,
                     recolectados.len()
                 );
             });
@@ -385,22 +382,24 @@ async fn encolar_descarga_cpv(
         }
 
         if recolectados.is_empty() {
-            let diag = cpv::obtener_ultimo_diagnostico_cpv();
-            let msg_error = if diag.is_empty() {
-                "No se obtuvieron registros CPV del INEGI para los filtros elegidos. Verifica tu conexión o token BISE.".to_string()
-            } else {
-                format!(
-                    "No se obtuvieron registros CPV para los filtros elegidos. Diagnóstico: {}",
-                    diag
-                )
-            };
-
+            let periodo_ref = *periodos_unicos.last().unwrap_or(&0);
+            let _ = app.emit(
+                "pipeline:debug_step",
+                PasoDepuracion {
+                    fuente: "CPV".to_string(),
+                    periodo: periodo_ref,
+                    paso_num: 6,
+                    nombre: "Inserción en SQLite".to_string(),
+                    estado: "ERROR".to_string(),
+                    detalle: "Cancelada: 0 registros válidos recolectados.".to_string(),
+                },
+            );
             mod_tarea(&tareas_arc, id, |t| {
                 t.fase = "ERROR".into();
                 t.progreso_descarga = 100;
                 t.progreso_insercion = 0;
                 t.registros_procesados = 0;
-                t.mensaje = msg_error;
+                t.mensaje = errores_periodos.join(" | ");
             });
             emitir_hud(&app, &db_path, &tareas_arc);
             return;
@@ -409,36 +408,92 @@ async fn encolar_descarga_cpv(
         let total_filas = recolectados.len();
         let total_rangos = recolectados
             .iter()
-            .filter(|r| {
-                r.indicador_id.starts_with("RANGOS_EDAD:")
-                    || r.indicador_id.starts_with("RANGOS_EDAD_4:")
-            })
+            .filter(|r| r.indicador_id.starts_with("RANGOS_EDAD:"))
             .count();
         let total_base = total_filas.saturating_sub(total_rangos);
+        let num_geos = recolectados
+            .iter()
+            .map(|r| r.cvegeo.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+
+        let periodo_ref = *periodos_ok.iter().next_back().unwrap_or(&0);
+        let _ = app.emit(
+            "pipeline:debug_step",
+            PasoDepuracion {
+                fuente: "CPV".to_string(),
+                periodo: periodo_ref,
+                paso_num: 6,
+                nombre: "Inserción en SQLite".to_string(),
+                estado: "EN_CURSO".to_string(),
+                detalle: format!(
+                    "Ejecutando transacción atómica para {} registros...",
+                    total_filas
+                ),
+            },
+        );
 
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "INSERTANDO_SQLITE".into();
             t.progreso_descarga = 100;
             t.total_registros = total_filas;
-            t.mensaje = "Ejecutando transacción atómica en SQLite...".into();
+            t.mensaje = format!("Insertando {} registros CPV en SQLite...", total_filas);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
 
         match db::insertar_lote_cpv(&db_path, &recolectados) {
             Ok(insertados) => {
+                let lista_ok: Vec<String> = periodos_ok.iter().map(|p| p.to_string()).collect();
+                let sufijo = if errores_periodos.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Avisos: {}", errores_periodos.join(" ; "))
+                };
+
+                let _ = app.emit(
+                    "pipeline:debug_step",
+                    PasoDepuracion {
+                        fuente: "CPV".to_string(),
+                        periodo: periodo_ref,
+                        paso_num: 6,
+                        nombre: "Inserción en SQLite".to_string(),
+                        estado: "OK".to_string(),
+                        detalle: format!(
+                            "Confirmados {} registros en cpv_demografia ({} locaciones, {} totales, {} rangos).",
+                            insertados, num_geos, total_base, total_rangos
+                        ),
+                    },
+                );
+
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "COMPLETADO".into();
                     t.registros_procesados = insertados;
                     t.progreso_insercion = 100;
                     t.mensaje = format!(
-                        "{} registros CPV confirmados ({} totales, {} rangos de edad).",
-                        insertados, total_base, total_rangos
+                        "{} registros CPV [{}] en {} locaciones ({} totales, {} rangos).{}",
+                        insertados,
+                        lista_ok.join(", "),
+                        num_geos,
+                        total_base,
+                        total_rangos,
+                        sufijo
                     );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
                 let _ = app.emit("data:updated", ());
             }
             Err(e) => {
+                let _ = app.emit(
+                    "pipeline:debug_step",
+                    PasoDepuracion {
+                        fuente: "CPV".to_string(),
+                        periodo: periodo_ref,
+                        paso_num: 6,
+                        nombre: "Inserción en SQLite".to_string(),
+                        estado: "ERROR".to_string(),
+                        detalle: format!("Rollback aplicado: {}", e),
+                    },
+                );
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "ERROR".into();
                     t.progreso_insercion = 0;
@@ -459,23 +514,28 @@ async fn encolar_descarga_saic(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u64, String> {
+    if solicitud.periodos.is_empty() {
+        return Err("Selecciona al menos un periodo censal SAIC.".into());
+    }
+
     let id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
-    let total_destinos = solicitud.destinos.len().max(1);
+    let total_periodos = solicitud.periodos.len().max(1);
 
     let tarea = TareaCola {
         id,
         fuente: "SAIC".into(),
         titulo: format!(
-            "Descarga SAIC 31-33 ({} claves exactas)",
-            solicitud.actividades.len()
+            "SAIC 31-33 Completo — {} ({} año(s))",
+            solicitud.nom_ent,
+            solicitud.periodos.len()
         ),
-        detalle_geo: format!("{} locaciones", solicitud.destinos.len()),
+        detalle_geo: format!("Entidad {} • Datos Abiertos CE 2024", solicitud.cve_ent),
         fase: "DESCARGANDO".into(),
-        progreso_descarga: 0,
+        progreso_descarga: 2,
         progreso_insercion: 0,
         registros_procesados: 0,
         total_registros: 0,
-        mensaje: "Extrayendo claves seleccionadas desde Datos Abiertos...".into(),
+        mensaje: "Descargando paquetes ZIP oficiales de Datos Abiertos...".into(),
     };
 
     state.tareas.lock().map_err(|e| e.to_string())?.insert(0, tarea);
@@ -484,67 +544,113 @@ async fn encolar_descarga_saic(
     emitir_hud(&app, &db_path, &tareas_arc);
 
     tokio::spawn(async move {
-        let mut recolectados = Vec::new();
-        let mut excepciones_confidencialidad = 0;
+        let mut recolectados: Vec<RegistroSAIC> = Vec::new();
+        let mut periodos_ok: BTreeSet<i32> = BTreeSet::new();
+        let mut errores_periodos: Vec<String> = Vec::new();
 
-        for (idx, dest) in solicitud.destinos.iter().enumerate() {
-            let pct = (((idx + 1) as f64 / total_destinos as f64) * 100.0) as u8;
+        let mut periodos_unicos = solicitud.periodos.clone();
+        periodos_unicos.sort();
+        periodos_unicos.dedup();
+
+        for (idx, per) in periodos_unicos.iter().enumerate() {
+            let pct_ini = ((idx as f64 / total_periodos as f64) * 100.0) as u8;
             mod_tarea(&tareas_arc, id, |t| {
-                t.progreso_descarga = pct;
+                t.progreso_descarga = pct_ini.max(5);
                 t.mensaje = format!(
-                    "Filtrando {} claves SCIAN en {}...",
-                    solicitud.actividades.len(),
-                    dest.nomgeo
+                    "Descargando y descomprimiendo CE {} de {} ({}/{})...",
+                    per,
+                    solicitud.nom_ent,
+                    idx + 1,
+                    total_periodos
                 );
             });
             emitir_hud(&app, &db_path, &tareas_arc);
 
-            match saic::descargar_lote_saic_por_destino(
+            match saic::descargar_saic_estado_por_periodo(
                 &db_path,
-                dest,
-                &solicitud.actividades,
-                &solicitud.periodos_filtro,
+                &solicitud.cve_ent,
+                &solicitud.nom_ent,
+                *per,
             )
             .await
             {
                 Ok(mut filas) => {
-                    excepciones_confidencialidad +=
-                        filas.iter().filter(|f| f.es_confidencial).count();
+                    periodos_ok.insert(*per);
                     recolectados.append(&mut filas);
                 }
-                Err(error_grave) => {
-                    mod_tarea(&tareas_arc, id, |t| {
-                        t.fase = "ERROR".into();
-                        t.progreso_insercion = 0;
-                        t.registros_procesados = 0;
-                        t.mensaje = format!(
-                            "Consulta abortada (Rollback aplicado, 0 guardados): {}",
-                            error_grave
-                        );
-                    });
-                    emitir_hud(&app, &db_path, &tareas_arc);
-                    return;
+                Err(err) => {
+                    errores_periodos.push(err);
                 }
             }
+
+            let pct = (((idx + 1) as f64 / total_periodos as f64) * 100.0) as u8;
+            mod_tarea(&tareas_arc, id, |t| {
+                t.progreso_descarga = pct;
+                t.mensaje = format!(
+                    "Procesados {}/{} paquetes SAIC • {} registros listos",
+                    idx + 1,
+                    total_periodos,
+                    recolectados.len()
+                );
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+        }
+
+        if recolectados.is_empty() {
+            mod_tarea(&tareas_arc, id, |t| {
+                t.fase = "ERROR".into();
+                t.progreso_descarga = 100;
+                t.progreso_insercion = 0;
+                t.registros_procesados = 0;
+                t.mensaje = errores_periodos.join(" | ");
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+            return;
         }
 
         let total_filas = recolectados.len();
+        let excepciones_confidencialidad =
+            recolectados.iter().filter(|f| f.es_confidencial).count();
+        let num_geos = recolectados
+            .iter()
+            .map(|r| r.cvegeo.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let num_claves = recolectados
+            .iter()
+            .map(|r| r.codigo_scian.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+
         mod_tarea(&tareas_arc, id, |t| {
             t.fase = "INSERTANDO_SQLITE".into();
+            t.progreso_descarga = 100;
             t.total_registros = total_filas;
-            t.mensaje = "Ejecutando transacción atómica en SQLite...".into();
+            t.mensaje = format!("Insertando {} registros SAIC en SQLite...", total_filas);
         });
         emitir_hud(&app, &db_path, &tareas_arc);
 
         match db::insertar_lote_saic(&db_path, &recolectados) {
             Ok(insertados) => {
+                let lista_ok: Vec<String> = periodos_ok.iter().map(|p| p.to_string()).collect();
+                let sufijo = if errores_periodos.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | Avisos: {}", errores_periodos.join(" ; "))
+                };
+
                 mod_tarea(&tareas_arc, id, |t| {
                     t.fase = "COMPLETADO".into();
                     t.registros_procesados = insertados;
                     t.progreso_insercion = 100;
                     t.mensaje = format!(
-                        "{} registros SAIC guardados en lote ({} reservados Art. 38).",
-                        insertados, excepciones_confidencialidad
+                        "{} registros SAIC [CE {}] en {} locaciones y {} claves 31-33 ({} Art. 38).{}",
+                        insertados,
+                        lista_ok.join(", "),
+                        num_geos,
+                        num_claves,
+                        excepciones_confidencialidad,
+                        sufijo
                     );
                 });
                 emitir_hud(&app, &db_path, &tareas_arc);
