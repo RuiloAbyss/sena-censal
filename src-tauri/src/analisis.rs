@@ -69,13 +69,10 @@ pub struct SolicitudAnalisisCAGR {
     pub periodo_economico: i32,
     /// "EDAD_LABORAL" (PTE 15-64), "1002000001" (Total), "1002000002" (Hombres), "1002000003" (Mujeres)
     pub indicador_cpv: String,
-    /// Si es true, sincroniza CAGR al año fiscal del censo económico (ej. CE 2024 -> 2023, CE 2004 -> 2003)
     #[serde(default = "default_true")]
     pub usar_anio_fiscal: bool,
-    /// "AUTO" (padre inmediato SCIAN, ej. 33993 -> 3399) o "SECTOR_31_33"
     #[serde(default = "default_modo_padre")]
     pub modo_padre_scian: String,
-    /// "PROPIO" (PTE de cada región), "ESTATAL" (PTE del estado padre), "NACIONAL" (PTE 00) o "SUMA_SELECCION"
     #[serde(default = "default_modo_pte")]
     pub modo_pte: String,
 }
@@ -227,6 +224,28 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
         .entry("00".to_string())
         .or_insert_with(|| "Estados Unidos Mexicanos (Nacional)".to_string());
 
+    // Lista blanca de municipios oficiales desde `cat_municipios`
+    let mut muns_validos: HashSet<String> = HashSet::new();
+    let mut ents_con_catalogo: HashSet<String> = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT cvegeo, cve_ent FROM cat_municipios") {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (g, e) in rows.flatten() {
+                muns_validos.insert(g.trim().to_string());
+                ents_con_catalogo.insert(e.trim().to_string());
+            }
+        }
+    }
+
+    let es_geo_oficial = |g: &str, ent: &str| -> bool {
+        if g.len() == 5 && ents_con_catalogo.contains(ent) {
+            muns_validos.contains(g)
+        } else {
+            true
+        }
+    };
+
     let mut mapa_regiones: BTreeMap<
         String,
         (String, String, String, BTreeSet<i32>, BTreeSet<i32>),
@@ -249,6 +268,9 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
             for (cvegeo, cve_ent, cve_mun, nomgeo, per) in rows.flatten() {
                 let g = cvegeo.trim().to_string();
                 let ent = cve_ent.trim().to_string();
+                if !es_geo_oficial(&g, &ent) {
+                    continue;
+                }
                 let mun = cve_mun.trim().to_string();
                 let nom = nomgeo.trim().to_string();
                 let entry = mapa_regiones.entry(g).or_insert_with(|| {
@@ -281,6 +303,9 @@ pub fn obtener_opciones_analisis_db(db_path: &PathBuf) -> Result<OpcionesAnalisi
             for (cvegeo, cve_ent, cve_mun, nomgeo, per) in rows.flatten() {
                 let g = cvegeo.trim().to_string();
                 let ent = cve_ent.trim().to_string();
+                if !es_geo_oficial(&g, &ent) {
+                    continue;
+                }
                 let mun = cve_mun.trim().to_string();
                 let nom = nomgeo.trim().to_string();
                 periodos_saic_set.insert(per);
@@ -597,13 +622,6 @@ fn calcular_cagr_region(
     }
 }
 
-/// Ejecuta el modelo completo de Especialización Regional y Detección de Clústeres:
-/// 1) Sincronización temporal CAGR de la PTE / población al año del censo económico.
-/// 2) Cálculo de los 3 cocientes (Fregoso Jasso, 2012):
-///    - Ks (CULS) = Ts / Es
-///    - Ki (CULI) = Ti / Ei
-///    - Kc (CC)   = (Ts / Ti) / (Ti / PTE)
-/// 3) Auditoría y validación positiva de clúster: Kc > 1 y Ks > Ki.
 pub fn ejecutar_analisis_cagr_db(
     db_path: &PathBuf,
     sol: SolicitudAnalisisCAGR,
@@ -659,7 +677,6 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // 1. Sincronizar población (CAGR) para cada región participante
     let mut filas_cagr = Vec::with_capacity(cvegeos_unicos.len());
     let mut mapa_cagr_por_geo: HashMap<String, FilaPoblacionCAGR> = HashMap::new();
 
@@ -678,7 +695,6 @@ pub fn ejecutar_analisis_cagr_db(
         filas_cagr.push(fila);
     }
 
-    // Calcular referencias auxiliares de PTE si el usuario eligió NACIONAL o ESTATAL
     let pte_nacional_ref: f64 = if modo_pte == "NACIONAL" {
         let (ent, nom, es_est, serie) = obtener_serie_poblacion(&conn, "00", indicador_cpv);
         calcular_cagr_region("00", ent, nom, es_est, &serie, anio_demografico).poblacion_estimada
@@ -700,7 +716,6 @@ pub fn ejecutar_analisis_cagr_db(
 
     let poblacion_total_estimada: f64 = filas_cagr.iter().map(|f| f.poblacion_estimada).sum();
 
-    // 2. Identificar claves SCIAN necesarias (objetivos + sus industrias padre)
     let mut codigos_necesarios: HashSet<String> = HashSet::new();
     for cod in &codigos_unicos {
         codigos_necesarios.insert(cod.clone());
@@ -720,7 +735,6 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // (cvegeo, codigo_scian) -> (descripcion, ue, po, es_confidencial)
     let mut mapa_saic: HashMap<(String, String), (String, f64, f64, bool)> = HashMap::new();
     let set_geo: HashSet<&str> = cvegeos_unicos.iter().map(|s| s.as_str()).collect();
 
@@ -753,7 +767,6 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // 3. Ejecutar el cálculo de los 3 cocientes (Ks, Ki, Kc) y validación de clúster
     let mut filas_clusters = Vec::new();
     let mut total_ue = 0.0;
     let mut total_po = 0.0;
@@ -809,7 +822,6 @@ pub fn ejecutar_analisis_cagr_db(
 
             let es_confidencial = conf_s || conf_i;
 
-            // Fase III: Auditoría y validación de datos completos
             let (datos_completos, observacion_incompleto) = if es_confidencial {
                 (false, "Reservado Art. 38 (LSNIEG)".to_string())
             } else if dato_sector.is_none() || ts <= 0.0 || es <= 0.0 {
@@ -835,12 +847,10 @@ pub fn ejecutar_analisis_cagr_db(
 
             let (kc, cumple_kc, cumple_cul, es_cluster, observacion) = if datos_completos {
                 total_validos += 1;
-                // Ecuación [13]: CC = (TTS / TTI) / (TTI / PTE)
                 let num = ts / ti;
                 let den = ti / pte_aplicada;
                 let kc_val = if den > 0.0 { num / den } else { 0.0 };
                 let ok_kc = kc_val > 1.0;
-                // Ecuación [14]: CULS > CULI (Ks > Ki)
                 let ok_cul = ks > ki;
                 let ok_cluster = ok_kc && ok_cul;
 
@@ -893,7 +903,6 @@ pub fn ejecutar_analisis_cagr_db(
         }
     }
 
-    // Ordenar mostrando primero los clústeres positivos por orden geográfico
     filas_clusters.sort_by(|a, b| {
         b.es_cluster
             .cmp(&a.es_cluster)

@@ -62,7 +62,12 @@ type MapaTabuladoEntidad = HashMap<String, HashMap<String, f64>>;
 struct CatalogoNombresGeo {
     entidades: HashMap<String, String>,
     municipios: HashMap<String, String>,
+    municipios_validos: HashSet<String>,
     nombres_por_geo: HashMap<String, String>,
+}
+
+fn es_municipio_valido(catalogo: &CatalogoNombresGeo, cvegeo: &str) -> bool {
+    catalogo.municipios_validos.is_empty() || catalogo.municipios_validos.contains(cvegeo)
 }
 
 fn nombre_indicador_cpv(indicador_id: &str) -> String {
@@ -230,6 +235,7 @@ fn cargar_catalogo_nombres_geo(
 ) -> CatalogoNombresGeo {
     let mut entidades = HashMap::new();
     let mut municipios = HashMap::new();
+    let mut municipios_validos = HashSet::new();
     let mut nombres_por_geo = HashMap::new();
 
     if cve_ent == "00" {
@@ -282,6 +288,9 @@ fn cargar_catalogo_nombres_geo(
                         if !norm.is_empty() {
                             municipios.insert(norm, m);
                         }
+                        if g.len() == 5 {
+                            municipios_validos.insert(g.clone());
+                        }
                         nombres_por_geo.insert(g, n);
                     }
                 }
@@ -292,6 +301,7 @@ fn cargar_catalogo_nombres_geo(
     CatalogoNombresGeo {
         entidades,
         municipios,
+        municipios_validos,
         nombres_por_geo,
     }
 }
@@ -564,6 +574,27 @@ fn extraer_clave_entidad(texto: &str) -> Option<String> {
     }
 }
 
+/// Para columnas combinadas: exige texto alfabético tras la clave de entidad (ej. "01 Aguascalientes")
+fn extraer_clave_entidad_con_nombre(texto: &str) -> Option<String> {
+    let t = texto.trim();
+    let digitos: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digitos.is_empty() || digitos.len() > 2 {
+        return None;
+    }
+    let resto = t[digitos.len()..].trim();
+    if resto.is_empty() || !resto.chars().next().unwrap_or(' ').is_alphabetic() {
+        return None;
+    }
+    let n = digitos.parse::<u32>().ok()?;
+    if n <= 32 {
+        Some(format!("{:02}", n))
+    } else {
+        None
+    }
+}
+
+/// Para columnas combinadas: exige texto alfabético tras el código de 3 o 5 dígitos
+/// (evita confundir números sueltos como "111", "116" o "248" con claves municipales).
 fn extraer_clave_municipio_explicita(texto: &str, ent_actual: &str) -> Option<String> {
     let t = texto.trim();
     let digitos: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -571,7 +602,7 @@ fn extraer_clave_municipio_explicita(texto: &str, ent_actual: &str) -> Option<St
         return None;
     }
     let resto = t[digitos.len()..].trim();
-    if !resto.is_empty() && !resto.chars().next().unwrap_or(' ').is_alphabetic() {
+    if resto.is_empty() || !resto.chars().next().unwrap_or(' ').is_alphabetic() {
         return None;
     }
     if digitos.len() == 5 && digitos.starts_with(ent_actual) {
@@ -640,20 +671,22 @@ fn actualizar_geo_desde_celda_combinada(
     if let Some(cl_mun) = extraer_clave_municipio_explicita(limpio, ent_actual) {
         if cl_mun == "000" {
             *mun_actual = "000".to_string();
-        } else {
+            return true;
+        }
+        let candidato_geo = format!("{}{}", ent_actual, cl_mun);
+        if es_municipio_valido(catalogo, &candidato_geo) {
             let nom = extraer_nombre_limpio_celda(limpio);
             if !nom.is_empty() {
-                nombres_excel
-                    .entry(format!("{}{}", ent_actual, cl_mun))
-                    .or_insert(nom);
+                nombres_excel.entry(candidato_geo).or_insert(nom);
             }
             *mun_actual = cl_mun;
             *entro_a_municipios = true;
+            return true;
         }
-        return true;
+        return false;
     }
 
-    if let Some(cl_ent) = extraer_clave_entidad(limpio) {
+    if let Some(cl_ent) = extraer_clave_entidad_con_nombre(limpio) {
         *ent_actual = cl_ent;
         *mun_actual = "000".to_string();
         return true;
@@ -672,12 +705,15 @@ fn actualizar_geo_desde_celda_combinada(
     }
 
     if let Some(cl_mun) = catalogo.municipios.get(&norm) {
-        nombres_excel
-            .entry(format!("{}{}", ent_actual, cl_mun))
-            .or_insert_with(|| limpio.to_string());
-        *mun_actual = cl_mun.clone();
-        *entro_a_municipios = true;
-        return true;
+        let candidato_geo = format!("{}{}", ent_actual, cl_mun);
+        if es_municipio_valido(catalogo, &candidato_geo) {
+            nombres_excel
+                .entry(candidato_geo)
+                .or_insert_with(|| limpio.to_string());
+            *mun_actual = cl_mun.clone();
+            *entro_a_municipios = true;
+            return true;
+        }
     }
 
     if cve_ent_esperada == "00" {
@@ -777,7 +813,6 @@ fn clasificar_grupo_edad(etiqueta: &str) -> Option<&'static str> {
     None
 }
 
-/// Detecta edades desplegadas simples (`0 años`, `1 año`, ..., `99 años`, `Menor de un año`)
 fn extraer_edad_simple(etiqueta: &str) -> Option<u32> {
     let norm = normalizar_texto(etiqueta);
     if norm.is_empty()
@@ -831,7 +866,6 @@ fn es_fila_de_datos(row: &[Data], c_edad: usize) -> bool {
     false
 }
 
-/// Genera una muestra compacta de las primeras filas no vacías de una hoja para depuración visual
 fn muestra_filas_hoja(filas: &[&[Data]]) -> String {
     let mut lineas = Vec::new();
     for (r, row) in filas.iter().take(25).enumerate() {
@@ -1078,13 +1112,14 @@ fn parsear_hoja_columnas_separadas(
                     {
                         mun_actual = "000".to_string();
                     } else if let Some(cl) = extraer_clave_municipio_flexible(&txt_m, &ent_actual) {
-                        let nom = extraer_nombre_limpio_celda(&txt_m);
-                        if !nom.is_empty() {
-                            nombres_excel
-                                .entry(format!("{}{}", ent_actual, cl))
-                                .or_insert(nom);
+                        let candidato = format!("{}{}", ent_actual, cl);
+                        if es_municipio_valido(catalogo, &candidato) {
+                            let nom = extraer_nombre_limpio_celda(&txt_m);
+                            if !nom.is_empty() {
+                                nombres_excel.entry(candidato).or_insert(nom);
+                            }
+                            mun_actual = cl;
                         }
-                        mun_actual = cl;
                     } else if let Some(cl) = catalogo.municipios.get(&norm_m) {
                         mun_actual = cl.clone();
                     }
@@ -1121,6 +1156,10 @@ fn parsear_hoja_columnas_separadas(
         } else {
             format!("{}{}", ent_actual, mun_actual)
         };
+
+        if cvegeo.len() == 5 && !es_municipio_valido(catalogo, &cvegeo) {
+            continue;
+        }
 
         let entry = mapa.entry(cvegeo).or_default();
         if clave_grupo == "TOTAL" {
@@ -1341,15 +1380,16 @@ fn parsear_hoja_grupos_en_columnas(
                         mun_actual = "000".to_string();
                         cambio_geo = true;
                     } else if let Some(cl) = extraer_clave_municipio_flexible(&txt_m, &ent_actual) {
-                        let nom = extraer_nombre_limpio_celda(&txt_m);
-                        if !nom.is_empty() {
-                            nombres_excel
-                                .entry(format!("{}{}", ent_actual, cl))
-                                .or_insert(nom);
+                        let candidato = format!("{}{}", ent_actual, cl);
+                        if es_municipio_valido(catalogo, &candidato) {
+                            let nom = extraer_nombre_limpio_celda(&txt_m);
+                            if !nom.is_empty() {
+                                nombres_excel.entry(candidato).or_insert(nom);
+                            }
+                            mun_actual = cl;
+                            entro_a_municipios = true;
+                            cambio_geo = true;
                         }
-                        mun_actual = cl;
-                        entro_a_municipios = true;
-                        cambio_geo = true;
                     } else if let Some(cl) = catalogo.municipios.get(&norm_m) {
                         mun_actual = cl.clone();
                         entro_a_municipios = true;
@@ -1401,6 +1441,10 @@ fn parsear_hoja_grupos_en_columnas(
             format!("{}{}", ent_actual, mun_actual)
         };
 
+        if cvegeo.len() == 5 && !es_municipio_valido(catalogo, &cvegeo) {
+            continue;
+        }
+
         let val_tot_fila = col_total_val
             .and_then(|ct| row.get(ct).and_then(celda_a_numero))
             .unwrap_or_else(|| {
@@ -1439,10 +1483,7 @@ fn parsear_hoja_grupos_en_columnas(
     }
 }
 
-/// FORMATO D (Guiado por contenido — agnóstico de encabezados):
-/// Escanea directamente qué columna contiene los grupos quinquenales (o edades simples 0..99)
-/// sin exigir palabras exactas en el encabezado. Resuelve CPV 1990/2000/2010 con encabezados
-/// divididos, columnas desplazadas o tablas de "edad desplegada".
+/// FORMATO D (Guiado por contenido — agnóstico de encabezados)
 fn parsear_hoja_por_contenido(
     filas: &[&[Data]],
     cve_ent_esperada: &str,
@@ -1458,8 +1499,7 @@ fn parsear_hoja_por_contenido(
         return None;
     }
 
-    // 1. Buscar la columna que contiene grupos quinquenales (o edades simples si no hay quinquenales)
-    let mut mejor_col_quinq: Option<(usize, usize, usize)> = None; // (col, distintos, primera_fila)
+    let mut mejor_col_quinq: Option<(usize, usize, usize)> = None;
     let mut mejor_col_simple: Option<(usize, usize, usize)> = None;
 
     for c in 0..max_cols {
@@ -1512,7 +1552,6 @@ fn parsear_hoja_por_contenido(
         return None;
     };
 
-    // 2. Detectar si la hoja menciona tamaño de localidad en las primeras filas
     let mut tiene_tam_loc = false;
     for row in filas.iter().take(primera_fila_edad.min(12)) {
         for cell in *row {
@@ -1523,7 +1562,6 @@ fn parsear_hoja_por_contenido(
         }
     }
 
-    // 3. Detectar columnas numéricas válidas a la derecha de `c_edad`
     let hdr_ini = primera_fila_edad.saturating_sub(6);
     let mut col_tot: Option<usize> = None;
     let mut col_hom: Option<usize> = None;
@@ -1561,7 +1599,6 @@ fn parsear_hoja_por_contenido(
         }
     }
 
-    // Validar que `col_tot` realmente tiene números en las filas de edades; si no, buscar por contenido
     let tiene_nums_en_col = |col_idx: usize| -> usize {
         filas
             .iter()
@@ -1598,7 +1635,6 @@ fn parsear_hoja_por_contenido(
     let c_hom = col_hom;
     let c_muj = col_muj;
 
-    // 4. Detectar si existe una columna geográfica a la izquierda de `c_edad`
     let mut col_geo_izq: Option<usize> = None;
     let mut col_tam_izq: Option<usize> = None;
 
@@ -1611,8 +1647,7 @@ fn parsear_hoja_por_contenido(
                 continue;
             }
             let norm = normalizar_texto(&txt);
-            if norm.contains("tamano") && norm.contains("localidad")
-                || norm.contains("habitantes")
+            if norm.contains("tamano") && norm.contains("localidad") || norm.contains("habitantes")
             {
                 hits_tam += 1;
             }
@@ -1630,7 +1665,6 @@ fn parsear_hoja_por_contenido(
         }
     }
 
-    // 5. Recorrer filas desde un par de filas antes del primer rango de edad
     let fila_ini = primera_fila_edad.saturating_sub(3);
     let mut mapa: MapaTabuladoEntidad = HashMap::new();
     let mut acum_simples: HashMap<String, HashMap<&'static str, f64>> = HashMap::new();
@@ -1713,6 +1747,9 @@ fn parsear_hoja_por_contenido(
             } else {
                 format!("{}{}", ent_actual, mun_actual)
             };
+            if cvegeo.len() == 5 && !es_municipio_valido(catalogo, &cvegeo) {
+                continue;
+            }
             let entry = mapa.entry(cvegeo).or_default();
             if clave_grupo == "TOTAL" {
                 entry.entry("1002000001".to_string()).or_insert(val_tot);
@@ -1739,6 +1776,9 @@ fn parsear_hoja_por_contenido(
                         } else {
                             format!("{}{}", ent_actual, mun_actual)
                         };
+                        if cvegeo.len() == 5 && !es_municipio_valido(catalogo, &cvegeo) {
+                            continue;
+                        }
                         let bucket = clave_rango_por_edad_simple(edad);
                         *acum_simples
                             .entry(cvegeo)
@@ -1753,7 +1793,6 @@ fn parsear_hoja_por_contenido(
             continue;
         }
 
-        // Si no hay columna geográfica aparte, la propia columna `c_edad` alterna encabezados geo y edades
         if col_geo_izq.is_none() {
             let tiene_est = mapa.contains_key(cve_ent_esperada);
             let cambio = actualizar_geo_desde_celda_combinada(
@@ -1776,6 +1815,9 @@ fn parsear_hoja_por_contenido(
                     } else {
                         format!("{}{}", ent_actual, mun_actual)
                     };
+                    if cvegeo.len() == 5 && !es_municipio_valido(catalogo, &cvegeo) {
+                        continue;
+                    }
                     let entry = mapa.entry(cvegeo).or_default();
                     entry.entry("1002000001".to_string()).or_insert(val_tot);
                     if let Some(h) = val_hom_opt {
@@ -1811,15 +1853,20 @@ fn puntuar_mapa_hoja(
     tiene_mun: bool,
     tiene_tam: bool,
     cve_ent_esperada: &str,
+    catalogo: &CatalogoNombresGeo,
 ) -> usize {
     let total_rangos: usize = mapa_hoja
-        .values()
-        .map(|m| m.keys().filter(|k| k.starts_with("RANGOS_EDAD:")).count())
+        .iter()
+        .filter(|(k, _)| k.len() != 5 || es_municipio_valido(catalogo, k))
+        .map(|(_, m)| m.keys().filter(|k| k.starts_with("RANGOS_EDAD:")).count())
         .sum();
     if total_rangos == 0 {
         return 0;
     }
-    let total_muns: usize = mapa_hoja.keys().filter(|k| k.len() == 5).count();
+    let total_muns: usize = mapa_hoja
+        .keys()
+        .filter(|k| k.len() == 5 && es_municipio_valido(catalogo, k))
+        .count();
     let mut puntaje = total_rangos * 10 + total_muns * 1000;
     if tiene_mun && cve_ent_esperada != "00" {
         puntaje += 5000;
@@ -1892,7 +1939,7 @@ where
         let mut mejor_hoja: Option<(usize, &str, MapaTabuladoEntidad)> = None;
         for (etiq, res) in intentos {
             if let Some((m, tiene_mun, tiene_tam)) = res {
-                let pts = puntuar_mapa_hoja(&m, tiene_mun, tiene_tam, cve_ent_esperada);
+                let pts = puntuar_mapa_hoja(&m, tiene_mun, tiene_tam, cve_ent_esperada, catalogo);
                 if pts > 0 && mejor_hoja.as_ref().map(|(p, _, _)| pts > *p).unwrap_or(true) {
                     mejor_hoja = Some((pts, etiq, m));
                 }
@@ -1901,7 +1948,10 @@ where
 
         if let Some((pts, etiq, m)) = mejor_hoja {
             let n_geos = m.len();
-            let n_muns = m.keys().filter(|k| k.len() == 5).count();
+            let n_muns = m
+                .keys()
+                .filter(|k| k.len() == 5 && es_municipio_valido(catalogo, k))
+                .count();
             let n_rangos: usize = m
                 .values()
                 .map(|v| v.keys().filter(|k| k.starts_with("RANGOS_EDAD:")).count())
@@ -1952,13 +2002,25 @@ where
         resumen_hojas.join(" | "),
     );
 
+    // Usar la hoja con mayor puntaje como fuente primaria y solo complementar claves válidas faltantes
     candidatas.sort_by(|a, b| b.0.cmp(&a.0));
     let mut mapa_final: MapaTabuladoEntidad = HashMap::new();
-    for (_, mapa_hoja) in candidatas {
+    for (idx, (_, mapa_hoja)) in candidatas.into_iter().enumerate() {
         for (geo, valores) in mapa_hoja {
-            let entry = mapa_final.entry(geo).or_default();
-            for (ind_id, val) in valores {
-                entry.entry(ind_id).or_insert(val);
+            if geo.len() == 5 && !es_municipio_valido(catalogo, &geo) {
+                continue;
+            }
+            if idx == 0 {
+                let entry = mapa_final.entry(geo).or_default();
+                for (ind_id, val) in valores {
+                    entry.entry(ind_id).or_insert(val);
+                }
+            } else {
+                // Hojas secundarias solo aportan si el geo aún no tiene datos en la hoja primaria
+                let entry = mapa_final.entry(geo).or_default();
+                for (ind_id, val) in valores {
+                    entry.entry(ind_id).or_insert(val);
+                }
             }
         }
     }
@@ -1976,7 +2038,6 @@ fn parsear_archivo_tabulado<F>(
 where
     F: Fn(u8, &str, &str, String),
 {
-    // 1. Verificar si es un ZIP contenedor con archivos .xlsx/.xls adentro (distinto a un .xlsx puro)
     if bytes.starts_with(b"PK\x03\x04") {
         if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) {
             let mut excel_internos = Vec::new();
@@ -2041,7 +2102,6 @@ where
         }
     }
 
-    // 2. Excel directo (.xlsx o .xls) — propaga el error REAL sin ocultarlo
     parsear_excel_tabulado(bytes, cve_ent_esperada, catalogo, nombres_excel, on_step)
 }
 
@@ -2251,7 +2311,7 @@ where
 }
 
 /// Descarga COMPLETA por Estado y Periodo exclusivamente desde los archivos oficiales del INEGI,
-/// emitiendo trazas paso a paso para depuración visual en la interfaz.
+/// aplicando validación estricta contra `cat_municipios`.
 pub async fn descargar_cpv_estado_por_periodo<F>(
     db_path: &PathBuf,
     cve_ent: &str,
@@ -2290,16 +2350,23 @@ where
 
     let mut salida = Vec::new();
     let mut geos_ok: Vec<String> = Vec::new();
+    let mut descartados_catalogo: Vec<String> = Vec::new();
     let mut total_rangos = 0usize;
     let mut total_base = 0usize;
 
     for (cvegeo, valores) in mapa {
-        let pertenece = if ent_key == "00" {
-            cvegeo == "00"
+        if ent_key == "00" {
+            if cvegeo != "00" {
+                continue;
+            }
+        } else if cvegeo == ent_key {
+            // Total estatal siempre permitido
+        } else if cvegeo.len() == 5 && cvegeo.starts_with(ent_key) {
+            if !es_municipio_valido(&catalogo, &cvegeo) {
+                descartados_catalogo.push(cvegeo);
+                continue;
+            }
         } else {
-            cvegeo == ent_key || (cvegeo.len() == 5 && cvegeo.starts_with(ent_key))
-        };
-        if !pertenece {
             continue;
         }
 
@@ -2351,10 +2418,12 @@ where
 
     geos_ok.sort();
     geos_ok.dedup();
+    descartados_catalogo.sort();
+    descartados_catalogo.dedup();
 
     if salida.is_empty() {
         let err = format!(
-            "CPV {} ent '{}': las hojas se leyeron pero 0 claves coincidieron con la entidad '{}'.",
+            "CPV {} ent '{}': las hojas se leyeron pero 0 claves oficiales coincidieron con la entidad '{}'.",
             periodo, ent_key, ent_key
         );
         on_step(5, "Mapeo geográfico y armado", "ERROR", err.clone());
@@ -2374,18 +2443,34 @@ where
         "OK"
     };
 
+    let nota_desc = if descartados_catalogo.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " | {} clave(s) fuera de cat_municipios descartadas: [{}]",
+            descartados_catalogo.len(),
+            descartados_catalogo
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+
     on_step(
         5,
         "Mapeo geográfico y armado",
         estado_paso5,
         format!(
-            "{} locaciones ({} municipios) • {} totales + {} rangos = {} registros | Claves: [{}]",
+            "{} locaciones ({} municipios válidos) • {} totales + {} rangos = {} registros | Claves: [{}]{}",
             geos_ok.len(),
             n_muns,
             total_base,
             total_rangos,
             salida.len(),
-            muestra_geos
+            muestra_geos,
+            nota_desc
         ),
     );
 

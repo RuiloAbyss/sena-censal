@@ -121,6 +121,36 @@ pub struct ResultadoConsultaAnalitica {
     pub filas: Vec<FilaResultadoAnalitico>,
 }
 
+/// Elimina registros municipales huérfanos (5 dígitos fuera de `cat_municipios`)
+/// únicamente para entidades cuyo catálogo municipal ya está sincronizado.
+pub fn depurar_huerfanos_cpv_db(conn: &Connection) -> Result<usize> {
+    let borrados_cpv = conn.execute(
+        "DELETE FROM cpv_demografia
+         WHERE LENGTH(cvegeo) = 5
+           AND EXISTS (
+               SELECT 1 FROM cat_municipios m WHERE m.cve_ent = cpv_demografia.cve_ent
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM cat_municipios m WHERE m.cvegeo = cpv_demografia.cvegeo
+           )",
+        [],
+    )?;
+
+    let borrados_saic = conn.execute(
+        "DELETE FROM saic_economia
+         WHERE LENGTH(cvegeo) = 5
+           AND EXISTS (
+               SELECT 1 FROM cat_municipios m WHERE m.cve_ent = saic_economia.cve_ent
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM cat_municipios m WHERE m.cvegeo = saic_economia.cvegeo
+           )",
+        [],
+    )?;
+
+    Ok(borrados_cpv + borrados_saic)
+}
+
 pub fn init_db(db_path: &PathBuf) -> Result<()> {
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -206,6 +236,10 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
         "ALTER TABLE saic_economia ADD COLUMN personal_ocupado REAL NOT NULL DEFAULT 0.0",
         [],
     );
+
+    // Saneamiento automático de claves municipales inválidas al arrancar
+    let _ = depurar_huerfanos_cpv_db(&conn);
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
 
     Ok(())
 }
@@ -299,6 +333,7 @@ pub fn guardar_municipios_db(db_path: &PathBuf, municipios: &[MunicipioGeo]) -> 
         }
     }
     tx.commit()?;
+    let _ = depurar_huerfanos_cpv_db(&conn);
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(n)
 }
@@ -428,6 +463,7 @@ pub fn insertar_lote_cpv(db_path: &PathBuf, lote: &[RegistroCPV]) -> Result<usiz
         }
     }
     tx.commit()?;
+    let _ = depurar_huerfanos_cpv_db(&conn);
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(insertados)
 }
@@ -477,6 +513,7 @@ pub fn insertar_lote_saic(db_path: &PathBuf, lote: &[RegistroSAIC]) -> Result<us
         }
     }
     tx.commit()?;
+    let _ = depurar_huerfanos_cpv_db(&conn);
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(insertados)
 }
