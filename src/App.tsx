@@ -6,9 +6,12 @@ import {
   EntidadGeo,
   EstadoHUD,
   MunicipioGeo,
+  RegistroBancoAnalisis,
+  SolicitudEjecucionEstudio,
   VistaMenu,
 } from "./types";
 import AnalisisModule from "./components/AnalisisModule";
+import BancoAnalisisModule from "./components/BancoAnalisisModule";
 import Sidebar from "./components/Sidebar";
 import QueueHUD from "./components/QueueHud";
 import CpvModule from "./components/CpvModule";
@@ -33,6 +36,8 @@ export default function App() {
   const [busquedaMun, setBusquedaMun] = useState<string>("");
 
   const [versionDatos, setVersionDatos] = useState<number>(0);
+  const [estudioPendiente, setEstudioPendiente] =
+    useState<SolicitudEjecucionEstudio | null>(null);
 
   const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
     tareas: [],
@@ -120,6 +125,18 @@ export default function App() {
   async function handleSincronizarGeo() {
     setHudAbierto(true);
     await invoke("sincronizar_catalogo_geo_inegi");
+  }
+
+  function handleEjecutarDesdeBanco(
+    estudio: RegistroBancoAnalisis,
+    advertencias: string[]
+  ) {
+    setEstudioPendiente({
+      estudio,
+      nonce: Date.now(),
+      advertencias,
+    });
+    setVistaActiva("ANALISIS");
   }
 
   const nomEntActiva = useMemo(() => {
@@ -443,10 +460,19 @@ export default function App() {
               destinosActivos={destinosResueltos}
               versionDatos={versionDatos}
             />
-          ) : vistaActiva === "CONFIGURACION" ? (
-            <ConfigModule />
+          ) : vistaActiva === "ANALISIS" ? (
+            <AnalisisModule
+              versionDatos={versionDatos}
+              estudioPendiente={estudioPendiente}
+              onEstudioConsumido={() => setEstudioPendiente(null)}
+              onAbrirBanco={() => setVistaActiva("BANCO")}
+            />
+          ) : vistaActiva === "BANCO" ? (
+            <BancoAnalisisModule
+              onEjecutarEstudio={handleEjecutarDesdeBanco}
+            />
           ) : (
-            <AnalisisModule versionDatos={versionDatos} />
+            <ConfigModule />
           )}
         </main>
       </div>

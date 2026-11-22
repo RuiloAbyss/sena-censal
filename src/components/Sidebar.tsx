@@ -14,23 +14,28 @@ export default function Sidebar({
   const menu: { id: VistaMenu; titulo: string; sub: string }[] = [
     {
       id: "DESCARGAR",
-      titulo: "Descargar Datos",
+      titulo: "1. Descargar Datos",
       sub: "INEGI • CPV & SAIC",
     },
     {
       id: "CONSULTA",
-      titulo: "Construir Consulta",
+      titulo: "2. Construir Consulta",
       sub: "Tablas Locales CPV & SAIC",
     },
     {
       id: "ANALISIS",
-      titulo: "Análisis Regional",
-      sub: "CAGR • Población & SCIAN",
+      titulo: "3. Análisis Regional",
+      sub: "CAGR • Clústeres Ks/Ki/Kc",
+    },
+    {
+      id: "BANCO",
+      titulo: "4. Banco de Análisis",
+      sub: "Estudios Guardados (.scn)",
     },
     {
       id: "CONFIGURACION",
-      titulo: "Configuración",
-      sub: "Token BISE y Limpieza BD",
+      titulo: "5. Configuración",
+      sub: "Mantenimiento y Limpieza BD",
     },
   ];
 
@@ -42,7 +47,7 @@ export default function Sidebar({
             SENA<span className="text-emerald-400">-Censal</span>
           </h1>
           <p className="text-[11px] text-slate-400 mt-0.5">
-            Análisis Regional & API INEGI
+            Análisis Regional & Datos INEGI
           </p>
         </div>
 

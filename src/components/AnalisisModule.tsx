@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { RegistroBancoAnalisis, SolicitudEjecucionEstudio } from "../types";
 import { CheckCircleIcon, DownloadIcon, RefreshIcon } from "./Icons";
 
 interface Props {
   versionDatos?: number;
+  estudioPendiente?: SolicitudEjecucionEstudio | null;
+  onEstudioConsumido?: () => void;
+  onAbrirBanco?: () => void;
 }
 
 interface EntidadOpcionAnalisis {
@@ -120,7 +124,12 @@ const MODOS_PTE = [
   { id: "SUMA_SELECCION", label: "Suma participantes" },
 ];
 
-export default function AnalisisModule({ versionDatos = 0 }: Props) {
+export default function AnalisisModule({
+  versionDatos = 0,
+  estudioPendiente = null,
+  onEstudioConsumido,
+  onAbrirBanco,
+}: Props) {
   const [opciones, setOpciones] = useState<OpcionesAnalisis>({
     entidades: [],
     regiones: [],
@@ -144,6 +153,18 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
   const [busquedaIndustria, setBusquedaIndustria] = useState<string>("");
   const [industriasSel, setIndustriasSel] = useState<string[]>([]);
 
+  // Guardado en Banco de Análisis
+  const [panelGuardarAbierto, setPanelGuardarAbierto] = useState(false);
+  const [nombreEstudio, setNombreEstudio] = useState("");
+  const [autorEstudio, setAutorEstudio] = useState("");
+  const [descripcionEstudio, setDescripcionEstudio] = useState("");
+  const [guardandoBanco, setGuardandoBanco] = useState(false);
+  const [mensajeBanco, setMensajeBanco] = useState("");
+  const [estudioCargadoInfo, setEstudioCargadoInfo] = useState<{
+    nombre: string;
+    advertencias: string[];
+  } | null>(null);
+
   // Resultados y exportación
   const [calculando, setCalculando] = useState(false);
   const [exportando, setExportando] = useState<string | null>(null);
@@ -158,27 +179,106 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
     useState<boolean>(true);
   const [busquedaResultados, setBusquedaResultados] = useState("");
 
-  async function cargarOpciones() {
+  const resultadosRef = useRef<HTMLDivElement | null>(null);
+
+  async function cargarOpciones(mantenerPeriodo = false) {
     setCargandoOpciones(true);
     setErrorMsg("");
     try {
       const data = await invoke<OpcionesAnalisis>("obtener_opciones_analisis");
       setOpciones(data);
-      if (data.periodos_saic.length > 0) {
+      if (!mantenerPeriodo && data.periodos_saic.length > 0) {
         setPeriodoEconomico((prev) =>
           data.periodos_saic.includes(prev) ? prev : data.periodos_saic[0]
         );
       }
+      return data;
     } catch (e) {
       setErrorMsg(String(e));
+      return null;
     } finally {
       setCargandoOpciones(false);
     }
   }
 
   useEffect(() => {
-    cargarOpciones();
+    cargarOpciones(Boolean(estudioPendiente));
   }, [versionDatos]);
+
+  // Hidratación y auto-ejecución cuando llega un estudio desde el Banco de Análisis
+  useEffect(() => {
+    if (!estudioPendiente) return;
+    let cancelado = false;
+
+    async function aplicarYEjecutar() {
+      const { estudio, advertencias = [] } = estudioPendiente!;
+      const cfg = estudio.configuracion;
+
+      setErrorMsg("");
+      setMensajeBanco("");
+      setUltimaExportacion(null);
+      setEstudioCargadoInfo({ nombre: estudio.nombre, advertencias });
+
+      // 1. Recargar opciones desde SQLite para reflejar datos recién descargados
+      await cargarOpciones(true);
+      if (cancelado) return;
+
+      // 2. Aplicar todas las configuraciones del estudio como si fueran manuales
+      setPeriodoEconomico(cfg.periodo_economico);
+      setUsarAnioFiscal(cfg.usar_anio_fiscal);
+      setIndicadorCpv(cfg.indicador_cpv);
+      setModoPte(cfg.modo_pte);
+      setModoPadreScian(cfg.modo_padre_scian);
+      setRegionesSel([...cfg.cvegeos]);
+      setIndustriasSel([...cfg.codigos_scian]);
+      setSoloClustersPositivos(cfg.solo_clusters_positivos);
+      setDescartarIncompletos(cfg.descartar_incompletos);
+
+      setNombreEstudio(estudio.nombre);
+      setAutorEstudio(estudio.autor);
+      setDescripcionEstudio(estudio.descripcion);
+
+      // 3. Ejecutar análisis automáticamente y saltar a resultados
+      setCalculando(true);
+      try {
+        const res = await invoke<ResultadoAnalisisCAGR>(
+          "ejecutar_analisis_cagr",
+          {
+            solicitud: {
+              cvegeos: cfg.cvegeos,
+              codigos_scian: cfg.codigos_scian,
+              periodo_economico: cfg.periodo_economico,
+              indicador_cpv: cfg.indicador_cpv,
+              usar_anio_fiscal: cfg.usar_anio_fiscal,
+              modo_padre_scian: cfg.modo_padre_scian,
+              modo_pte: cfg.modo_pte,
+            },
+          }
+        );
+        if (cancelado) return;
+        setResultado(res);
+        setVistaTabla("CLUSTERS");
+        setTimeout(() => {
+          resultadosRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        }, 120);
+      } catch (e) {
+        if (!cancelado) setErrorMsg(String(e));
+      } finally {
+        if (!cancelado) {
+          setCalculando(false);
+          onEstudioConsumido?.();
+        }
+      }
+    }
+
+    aplicarYEjecutar();
+    return () => {
+      cancelado = true;
+    };
+  }, [estudioPendiente?.nonce]);
 
   const regionesVisibles = useMemo(() => {
     const q = busquedaRegion.trim().toLowerCase();
@@ -199,11 +299,6 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
     [opciones.industrias, periodoEconomico]
   );
 
-  useEffect(() => {
-    const setValidas = new Set(industriasDelPeriodo.map((i) => i.codigo_scian));
-    setIndustriasSel((prev) => prev.filter((c) => setValidas.has(c)));
-  }, [industriasDelPeriodo]);
-
   const industriasVisibles = useMemo(() => {
     const q = busquedaIndustria.trim().toLowerCase();
     return industriasDelPeriodo.filter((it) => {
@@ -215,6 +310,16 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
       );
     });
   }, [industriasDelPeriodo, nivelScianFiltro, busquedaIndustria]);
+
+  function handleCambiarPeriodo(nuevoPeriodo: number) {
+    setPeriodoEconomico(nuevoPeriodo);
+    const validas = new Set(
+      opciones.industrias
+        .filter((i) => i.periodo === nuevoPeriodo)
+        .map((i) => i.codigo_scian)
+    );
+    setIndustriasSel((prev) => prev.filter((c) => validas.has(c)));
+  }
 
   function toggleRegion(cvegeo: string) {
     setRegionesSel((prev) =>
@@ -254,6 +359,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
   async function handleEjecutarAnalisis() {
     setErrorMsg("");
     setUltimaExportacion(null);
+    setEstudioCargadoInfo(null);
     if (regionesSel.length === 0) {
       setErrorMsg("Marca al menos un estado o municipio participante.");
       return;
@@ -282,6 +388,65 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
       setErrorMsg(String(e));
     } finally {
       setCalculando(false);
+    }
+  }
+
+  async function handleGuardarEnBanco(exportarScnTrasGuardar = false) {
+    setErrorMsg("");
+    setMensajeBanco("");
+    if (regionesSel.length === 0 || industriasSel.length === 0) {
+      setErrorMsg(
+        "Selecciona al menos una región y una industria SCIAN antes de guardar el estudio."
+      );
+      return;
+    }
+    const nombreFinal =
+      nombreEstudio.trim() ||
+      `Estudio CE ${periodoEconomico} (${industriasSel.slice(0, 2).join(", ")})`;
+
+    setGuardandoBanco(true);
+    try {
+      const guardado = await invoke<RegistroBancoAnalisis>(
+        "guardar_en_banco_analisis",
+        {
+          solicitud: {
+            id: null,
+            nombre: nombreFinal,
+            autor: autorEstudio.trim(),
+            descripcion: descripcionEstudio.trim(),
+            configuracion: {
+              cvegeos: regionesSel,
+              codigos_scian: industriasSel,
+              periodo_economico: periodoEconomico,
+              indicador_cpv: indicadorCpv,
+              usar_anio_fiscal: usarAnioFiscal,
+              modo_padre_scian: modoPadreScian,
+              modo_pte: modoPte,
+              solo_clusters_positivos: soloClustersPositivos,
+              descartar_incompletos: descartarIncompletos,
+            },
+          },
+        }
+      );
+
+      if (exportarScnTrasGuardar) {
+        const exp = await invoke<{
+          ruta_archivo: string;
+          nombre_archivo: string;
+        }>("exportar_analisis_scn", { id: guardado.id });
+        setMensajeBanco(
+          `Guardado en el Banco y exportado como ${exp.nombre_archivo} (${exp.ruta_archivo}).`
+        );
+      } else {
+        setMensajeBanco(
+          `Estudio "${guardado.nombre}" guardado correctamente en el Banco de Análisis.`
+        );
+      }
+      setPanelGuardarAbierto(false);
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setGuardandoBanco(false);
     }
   }
 
@@ -398,18 +563,26 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
               <strong className="text-emerald-400 font-mono">Ks (CULS)</strong>,{" "}
               <strong className="text-cyan-400 font-mono">Ki (CULI)</strong> y{" "}
               <strong className="text-amber-300 font-mono">Kc (CC)</strong> con
-              exportación estilizada a Excel.
+              guardado en Banco (.scn) y exportación estilizada a Excel.
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={cargarOpciones}
+              onClick={() => cargarOpciones(false)}
               disabled={cargandoOpciones}
               className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5"
             >
               <RefreshIcon className="w-3.5 h-3.5 text-emerald-400" />
               <span>{cargandoOpciones ? "Cargando..." : "Actualizar BD"}</span>
+            </button>
+
+            <button
+              onClick={() => setPanelGuardarAbierto(!panelGuardarAbierto)}
+              disabled={regionesSel.length === 0 || industriasSel.length === 0}
+              className="px-3.5 py-2 rounded-lg bg-cyan-600/20 border border-cyan-500/50 hover:bg-cyan-600/35 disabled:opacity-40 text-cyan-200 text-xs font-semibold transition"
+            >
+              Guardar en Banco (.scn)
             </button>
 
             <button
@@ -430,6 +603,113 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
             </button>
           </div>
         </div>
+
+        {/* Panel desplegable para guardar en el Banco de Análisis */}
+        {panelGuardarAbierto && (
+          <div className="p-4 rounded-lg bg-[#0B0F17] border border-cyan-500/40 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-300">
+                Guardar configuración en el Banco de Análisis
+              </h3>
+              <button
+                onClick={() => setPanelGuardarAbierto(false)}
+                className="text-xs text-slate-400 hover:text-white"
+              >
+                Cerrar
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <input
+                type="text"
+                value={nombreEstudio}
+                onChange={(e) => setNombreEstudio(e.target.value)}
+                placeholder="Nombre del estudio (ej. Clústeres Jugueteros 2023)"
+                className="bg-[#111726] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+              />
+              <input
+                type="text"
+                value={autorEstudio}
+                onChange={(e) => setAutorEstudio(e.target.value)}
+                placeholder="Autor / Institución (opcional)"
+                className="bg-[#111726] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+              />
+            </div>
+
+            <textarea
+              value={descripcionEstudio}
+              onChange={(e) => setDescripcionEstudio(e.target.value)}
+              rows={2}
+              placeholder="Notas metodológicas o hipótesis del estudio (opcional)..."
+              className="w-full bg-[#111726] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-mono text-slate-400">
+                Guardará {regionesSel.length} región(es),{" "}
+                {industriasSel.length} industria(s), CE {periodoEconomico} y
+                filtros activos.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => handleGuardarEnBanco(false)}
+                  disabled={guardandoBanco}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold"
+                >
+                  {guardandoBanco ? "Guardando..." : "Guardar en Banco"}
+                </button>
+                <button
+                  onClick={() => handleGuardarEnBanco(true)}
+                  disabled={guardandoBanco}
+                  className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-xs font-bold"
+                >
+                  Guardar y Exportar .scn
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {estudioCargadoInfo && (
+          <div className="p-3 rounded-lg bg-cyan-950/35 border border-cyan-500/40 text-xs space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-cyan-200 font-semibold">
+              <span>
+                Estudio cargado y ejecutado desde el Banco:{" "}
+                <strong className="text-white">
+                  {estudioCargadoInfo.nombre}
+                </strong>
+              </span>
+              {onAbrirBanco && (
+                <button
+                  onClick={onAbrirBanco}
+                  className="text-[11px] font-mono text-emerald-300 hover:underline"
+                >
+                  Volver al Banco
+                </button>
+              )}
+            </div>
+            {estudioCargadoInfo.advertencias.length > 0 && (
+              <div className="text-[11px] font-mono text-amber-300">
+                Avisos durante la descarga previa:{" "}
+                {estudioCargadoInfo.advertencias.join(" | ")}
+              </div>
+            )}
+          </div>
+        )}
+
+        {mensajeBanco && (
+          <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-xs text-emerald-200 flex flex-wrap items-center justify-between gap-2">
+            <span>{mensajeBanco}</span>
+            {onAbrirBanco && (
+              <button
+                onClick={onAbrirBanco}
+                className="text-[11px] font-mono text-cyan-300 hover:underline shrink-0"
+              >
+                Abrir Banco de Análisis →
+              </button>
+            )}
+          </div>
+        )}
 
         {errorMsg && (
           <div className="p-3 rounded-lg bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-mono">
@@ -454,7 +734,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                   return (
                     <button
                       key={anio}
-                      onClick={() => setPeriodoEconomico(anio)}
+                      onClick={() => handleCambiarPeriodo(anio)}
                       className={`px-3 py-1.5 rounded-lg border text-xs font-mono transition ${
                         act
                           ? "bg-emerald-600/20 border-emerald-500 text-white font-bold"
@@ -791,7 +1071,10 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
 
       {/* PANEL DE RESULTADOS */}
       {resultado && (
-        <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
+        <div
+          ref={resultadosRef}
+          className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4"
+        >
           {/* KPIs */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-emerald-500/30">
@@ -1084,8 +1367,7 @@ export default function AnalisisModule({ versionDatos = 0 }: Props) {
                       >
                         No hay registros que cumplan los filtros actuales. Si
                         aparecen descartados, desmarca "Descartar incompletos"
-                        para ver el motivo de auditoría (ej. clave padre
-                        faltante).
+                        para ver el motivo de auditoría.
                       </td>
                     </tr>
                   ) : (

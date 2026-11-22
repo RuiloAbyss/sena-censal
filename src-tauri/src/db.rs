@@ -223,6 +223,16 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             PRIMARY KEY (cvegeo, codigo_scian, periodo)
         );
 
+        CREATE TABLE IF NOT EXISTS banco_analisis (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nombre TEXT NOT NULL,
+            autor TEXT NOT NULL DEFAULT '',
+            descripcion TEXT NOT NULL DEFAULT '',
+            config_json TEXT NOT NULL,
+            creado_en DATETIME DEFAULT (datetime('now', 'localtime')),
+            actualizado_en DATETIME DEFAULT (datetime('now', 'localtime'))
+        );
+
         CREATE INDEX IF NOT EXISTS idx_cpv_ent_per ON cpv_demografia(cve_ent, periodo);
         CREATE INDEX IF NOT EXISTS idx_saic_ent_per ON saic_economia(cve_ent, periodo);
         ",

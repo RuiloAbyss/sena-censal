@@ -1,4 +1,39 @@
-export type VistaMenu = "DESCARGAR" | "CONSULTA" | "RESULTADOS" | "CONFIGURACION";
+export type VistaMenu =
+  | "DESCARGAR"
+  | "CONSULTA"
+  | "ANALISIS"
+  | "BANCO"
+  | "CONFIGURACION";
+
+export interface ConfiguracionAnalisisSCN {
+  cvegeos: string[];
+  codigos_scian: string[];
+  periodo_economico: number;
+  indicador_cpv: string;
+  usar_anio_fiscal: boolean;
+  modo_padre_scian: string;
+  modo_pte: string;
+  solo_clusters_positivos: boolean;
+  descartar_incompletos: boolean;
+}
+
+export interface RegistroBancoAnalisis {
+  id: number;
+  nombre: string;
+  autor: string;
+  descripcion: string;
+  creado_en: string;
+  actualizado_en: string;
+  configuracion: ConfiguracionAnalisisSCN;
+  entidades_requeridas: string[];
+  periodos_cpv_requeridos: number[];
+}
+
+export interface SolicitudEjecucionEstudio {
+  estudio: RegistroBancoAnalisis;
+  nonce: number;
+  advertencias?: string[];
+}
 
 export interface EntidadGeo {
   cve_ent: string;

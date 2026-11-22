@@ -1,4 +1,5 @@
 pub mod analisis;
+pub mod banco;
 pub mod config;
 pub mod cpv;
 pub mod db;
@@ -7,6 +8,10 @@ pub mod geo;
 pub mod saic;
 
 use analisis::{OpcionesAnalisis, ResultadoAnalisisCAGR, SolicitudAnalisisCAGR};
+use banco::{
+    ProgresoPreparacionBanco, RegistroBancoAnalisis, RespuestaExportacionSCN,
+    ResultadoPreparacionBanco, SolicitudGuardarBanco,
+};
 use cpv::{PasoDepuracion, SolicitudDescargaCPV};
 use db::{
     EntidadGeo, EstadoDescargas, ItemCatalogoScian, MunicipioGeo, ParametrosConsultaAnalitica,
@@ -671,6 +676,125 @@ async fn encolar_descarga_saic(
     Ok(id)
 }
 
+// === BANCO DE ANÁLISIS (.scn) ===
+
+#[tauri::command]
+fn listar_banco_analisis(state: State<'_, AppState>) -> Result<Vec<RegistroBancoAnalisis>, String> {
+    banco::listar_banco_analisis_db(&state.db_path)
+}
+
+#[tauri::command]
+fn guardar_en_banco_analisis(
+    solicitud: SolicitudGuardarBanco,
+    state: State<'_, AppState>,
+) -> Result<RegistroBancoAnalisis, String> {
+    banco::guardar_en_banco_db(&state.db_path, solicitud)
+}
+
+#[tauri::command]
+fn eliminar_banco_analisis(id: i64, state: State<'_, AppState>) -> Result<usize, String> {
+    banco::eliminar_estudio_banco_db(&state.db_path, id)
+}
+
+#[tauri::command]
+fn exportar_analisis_scn(
+    id: i64,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RespuestaExportacionSCN, String> {
+    let base_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().desktop_dir())
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| format!("No se pudo ubicar la carpeta de descargas: {}", e))?;
+
+    let carpeta_estudios = base_dir.join("SENA-Censal").join("estudios");
+    banco::exportar_estudio_scn(&state.db_path, &carpeta_estudios, id)
+}
+
+#[tauri::command]
+fn importar_analisis_scn(
+    contenido: String,
+    state: State<'_, AppState>,
+) -> Result<RegistroBancoAnalisis, String> {
+    banco::importar_estudio_scn_db(&state.db_path, &contenido)
+}
+
+#[tauri::command]
+async fn preparar_datos_banco_analisis(
+    id: i64,
+    forzar_redescarga: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ResultadoPreparacionBanco, String> {
+    let db_path = state.db_path.clone();
+    let tareas_arc = Arc::clone(&state.tareas);
+    let estudio_meta = banco::obtener_estudio_banco_db(&db_path, id)?;
+
+    let task_id = TASK_ID_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tarea = TareaCola {
+        id: task_id,
+        fuente: "BANCO".into(),
+        titulo: format!("Preparar estudio: {}", estudio_meta.nombre),
+        detalle_geo: format!(
+            "{} entidad(es) • CE {}",
+            estudio_meta.entidades_requeridas.len(),
+            estudio_meta.configuracion.periodo_economico
+        ),
+        fase: "DESCARGANDO".into(),
+        progreso_descarga: 2,
+        progreso_insercion: 0,
+        registros_procesados: 0,
+        total_registros: 0,
+        mensaje: "Verificando insumos locales requeridos...".into(),
+    };
+    tareas_arc.lock().map_err(|e| e.to_string())?.insert(0, tarea);
+    emitir_hud(&app, &db_path, &tareas_arc);
+
+    let app_prog = app.clone();
+    let tareas_prog = Arc::clone(&tareas_arc);
+    let db_prog = db_path.clone();
+
+    let on_progress = move |p: ProgresoPreparacionBanco| {
+        let pct = ((p.paso_actual as f64 / p.total_pasos.max(1) as f64) * 100.0) as u8;
+        mod_tarea(&tareas_prog, task_id, |t| {
+            t.progreso_descarga = pct;
+            t.mensaje = p.mensaje.clone();
+        });
+        let _ = app_prog.emit("banco:prep_progress", p);
+        emitir_hud(&app_prog, &db_prog, &tareas_prog);
+    };
+
+    match banco::preparar_datos_estudio(&db_path, id, forzar_redescarga, &on_progress).await {
+        Ok(res) => {
+            mod_tarea(&tareas_arc, task_id, |t| {
+                t.fase = "COMPLETADO".into();
+                t.progreso_descarga = 100;
+                t.progreso_insercion = 100;
+                t.mensaje = format!(
+                    "Listo: {} descarga(s) realizadas, {} ya en SQLite.",
+                    res.descargas_realizadas, res.omitidas_en_bd
+                );
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+            if res.descargas_realizadas > 0 {
+                let _ = app.emit("geo:catalog_ready", ());
+                let _ = app.emit("data:updated", ());
+            }
+            Ok(res)
+        }
+        Err(err) => {
+            mod_tarea(&tareas_arc, task_id, |t| {
+                t.fase = "ERROR".into();
+                t.mensaje = err.clone();
+            });
+            emitir_hud(&app, &db_path, &tareas_arc);
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
 fn obtener_opciones_analisis(state: State<'_, AppState>) -> Result<OpcionesAnalisis, String> {
     analisis::obtener_opciones_analisis_db(&state.db_path)
@@ -970,6 +1094,12 @@ pub fn run() {
             sincronizar_catalogo_geo_inegi,
             encolar_descarga_cpv,
             encolar_descarga_saic,
+            listar_banco_analisis,
+            guardar_en_banco_analisis,
+            eliminar_banco_analisis,
+            exportar_analisis_scn,
+            importar_analisis_scn,
+            preparar_datos_banco_analisis,
             obtener_opciones_analisis,
             ejecutar_analisis_cagr,
             exportar_analisis_excel,
