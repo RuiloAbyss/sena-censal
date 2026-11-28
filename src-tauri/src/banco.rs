@@ -25,6 +25,7 @@ pub struct RegistroBancoAnalisis {
     pub nombre: String,
     pub autor: String,
     pub descripcion: String,
+    pub serie_id: String,
     pub creado_en: String,
     pub actualizado_en: String,
     pub configuracion: ConfiguracionAnalisisSCN,
@@ -38,7 +39,16 @@ pub struct SolicitudGuardarBanco {
     pub nombre: String,
     pub autor: String,
     pub descripcion: String,
+    #[serde(default)]
+    pub serie_id: String,
     pub configuracion: ConfiguracionAnalisisSCN,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolicitudReplicarPeriodo {
+    pub id_origen: i64,
+    pub nuevo_periodo_economico: i32,
+    pub nuevo_nombre: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +56,8 @@ pub struct MetadatosSCN {
     pub nombre: String,
     pub autor: String,
     pub descripcion: String,
+    #[serde(default)]
+    pub serie_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +111,6 @@ fn deducir_codigo_padre(codigo: &str, modo_padre: &str) -> String {
     }
 }
 
-/// Determina qué entidades SAIC, entidades CPV y los 2 censos CPV más próximos requiere el estudio.
 pub fn calcular_requisitos_datos(cfg: &ConfiguracionAnalisisSCN) -> RequisitosDatosSCN {
     let mut ent_saic: BTreeSet<String> = BTreeSet::new();
     let mut ent_cpv: BTreeSet<String> = BTreeSet::new();
@@ -152,6 +163,7 @@ fn construir_registro(
     nombre: String,
     autor: String,
     descripcion: String,
+    serie_id: String,
     creado_en: String,
     actualizado_en: String,
     configuracion: ConfiguracionAnalisisSCN,
@@ -166,6 +178,7 @@ fn construir_registro(
         nombre,
         autor,
         descripcion,
+        serie_id,
         creado_en,
         actualizado_en,
         configuracion,
@@ -178,7 +191,7 @@ pub fn listar_banco_analisis_db(db_path: &PathBuf) -> Result<Vec<RegistroBancoAn
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, nombre, autor, descripcion, config_json, creado_en, actualizado_en
+            "SELECT id, nombre, autor, descripcion, config_json, COALESCE(serie_id, ''), creado_en, actualizado_en
              FROM banco_analisis
              ORDER BY actualizado_en DESC, id DESC",
         )
@@ -194,19 +207,22 @@ pub fn listar_banco_analisis_db(db_path: &PathBuf) -> Result<Vec<RegistroBancoAn
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })
         .map_err(|e| e.to_string())?;
 
     let mut lista = Vec::new();
     for row in rows.flatten() {
-        let (id, nombre, autor, descripcion, config_json, creado_en, actualizado_en) = row;
+        let (id, nombre, autor, descripcion, config_json, serie_id, creado_en, actualizado_en) =
+            row;
         if let Ok(cfg) = serde_json::from_str::<ConfiguracionAnalisisSCN>(&config_json) {
             lista.push(construir_registro(
                 id,
                 nombre,
                 autor,
                 descripcion,
+                serie_id,
                 creado_en,
                 actualizado_en,
                 cfg,
@@ -223,7 +239,7 @@ pub fn obtener_estudio_banco_db(
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     let row = conn
         .query_row(
-            "SELECT id, nombre, autor, descripcion, config_json, creado_en, actualizado_en
+            "SELECT id, nombre, autor, descripcion, config_json, COALESCE(serie_id, ''), creado_en, actualizado_en
              FROM banco_analisis
              WHERE id = ?1",
             params![id],
@@ -236,12 +252,13 @@ pub fn obtener_estudio_banco_db(
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             },
         )
         .map_err(|_| format!("No se encontró el estudio #{} en el Banco de Análisis.", id))?;
 
-    let (id, nombre, autor, descripcion, config_json, creado_en, actualizado_en) = row;
+    let (id, nombre, autor, descripcion, config_json, serie_id, creado_en, actualizado_en) = row;
     let cfg: ConfiguracionAnalisisSCN = serde_json::from_str(&config_json)
         .map_err(|e| format!("Configuración corrupta en el estudio #{}: {}", id, e))?;
 
@@ -250,6 +267,7 @@ pub fn obtener_estudio_banco_db(
         nombre,
         autor,
         descripcion,
+        serie_id,
         creado_en,
         actualizado_en,
         cfg,
@@ -273,6 +291,7 @@ pub fn guardar_en_banco_db(
 
     let autor = sol.autor.trim().to_string();
     let descripcion = sol.descripcion.trim().to_string();
+    let serie_id = sol.serie_id.trim().to_string();
     let config_json = serde_json::to_string(&sol.configuracion).map_err(|e| e.to_string())?;
 
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
@@ -283,28 +302,28 @@ pub fn guardar_en_banco_db(
         let affected = conn
             .execute(
                 "UPDATE banco_analisis
-                 SET nombre = ?1, autor = ?2, descripcion = ?3, config_json = ?4,
+                 SET nombre = ?1, autor = ?2, descripcion = ?3, config_json = ?4, serie_id = ?5,
                      actualizado_en = datetime('now', 'localtime')
-                 WHERE id = ?5",
-                params![nombre, autor, descripcion, config_json, existing_id],
+                 WHERE id = ?6",
+                params![nombre, autor, descripcion, config_json, serie_id, existing_id],
             )
             .map_err(|e| e.to_string())?;
         if affected > 0 {
             existing_id
         } else {
             conn.execute(
-                "INSERT INTO banco_analisis (nombre, autor, descripcion, config_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![nombre, autor, descripcion, config_json],
+                "INSERT INTO banco_analisis (nombre, autor, descripcion, config_json, serie_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![nombre, autor, descripcion, config_json, serie_id],
             )
             .map_err(|e| e.to_string())?;
             conn.last_insert_rowid()
         }
     } else {
         conn.execute(
-            "INSERT INTO banco_analisis (nombre, autor, descripcion, config_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![nombre, autor, descripcion, config_json],
+            "INSERT INTO banco_analisis (nombre, autor, descripcion, config_json, serie_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![nombre, autor, descripcion, config_json, serie_id],
         )
         .map_err(|e| e.to_string())?;
         conn.last_insert_rowid()
@@ -312,6 +331,116 @@ pub fn guardar_en_banco_db(
 
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     obtener_estudio_banco_db(db_path, id_final)
+}
+
+/// Replica un estudio del Banco hacia otro periodo económico y los vincula bajo el mismo `serie_id`.
+pub fn replicar_estudio_periodo_db(
+    db_path: &PathBuf,
+    sol: SolicitudReplicarPeriodo,
+) -> Result<RegistroBancoAnalisis, String> {
+    if !matches!(
+        sol.nuevo_periodo_economico,
+        2004 | 2009 | 2014 | 2019 | 2024
+    ) {
+        return Err("Selecciona un periodo económico válido (2004, 2009, 2014, 2019 o 2024).".into());
+    }
+
+    let origen = obtener_estudio_banco_db(db_path, sol.id_origen)?;
+    let serie_id = if origen.serie_id.trim().is_empty() {
+        let nuevo_sid = format!("SERIE-{}", origen.id);
+        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE banco_analisis SET serie_id = ?1 WHERE id = ?2",
+            params![nuevo_sid, origen.id],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        nuevo_sid
+    } else {
+        origen.serie_id.clone()
+    };
+
+    let mut nueva_cfg = origen.configuracion.clone();
+    nueva_cfg.periodo_economico = sol.nuevo_periodo_economico;
+
+    let nombre_base = origen
+        .nombre
+        .split("— CE ")
+        .next()
+        .unwrap_or(&origen.nombre)
+        .trim();
+
+    let nombre_final = sol
+        .nuevo_nombre
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} — CE {}", nombre_base, sol.nuevo_periodo_economico));
+
+    let desc_final = if origen.descripcion.trim().is_empty() {
+        format!(
+            "Réplica longitudinal vinculada a '{}' para el Censo Económico {}.",
+            origen.nombre, sol.nuevo_periodo_economico
+        )
+    } else {
+        origen.descripcion.clone()
+    };
+
+    guardar_en_banco_db(
+        db_path,
+        SolicitudGuardarBanco {
+            id: None,
+            nombre: nombre_final,
+            autor: origen.autor,
+            descripcion: desc_final,
+            serie_id,
+            configuracion: nueva_cfg,
+        },
+    )
+}
+
+/// Vincula `id_estudio` a la misma serie temporal que `id_destino` (o lo desvincula si `id_destino` es `None`).
+pub fn vincular_estudio_serie_db(
+    db_path: &PathBuf,
+    id_estudio: i64,
+    id_destino: Option<i64>,
+) -> Result<String, String> {
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(dest_id) = id_destino {
+        if dest_id == id_estudio {
+            return Err("Selecciona otro estudio distinto para vincular.".into());
+        }
+        let dest = obtener_estudio_banco_db(db_path, dest_id)?;
+        let sid = if dest.serie_id.trim().is_empty() {
+            let nuevo = format!("SERIE-{}", dest.id);
+            conn.execute(
+                "UPDATE banco_analisis SET serie_id = ?1 WHERE id = ?2",
+                params![nuevo, dest.id],
+            )
+            .map_err(|e| e.to_string())?;
+            nuevo
+        } else {
+            dest.serie_id
+        };
+
+        conn.execute(
+            "UPDATE banco_analisis SET serie_id = ?1, actualizado_en = datetime('now', 'localtime') WHERE id = ?2",
+            params![sid, id_estudio],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(sid)
+    } else {
+        conn.execute(
+            "UPDATE banco_analisis SET serie_id = '', actualizado_en = datetime('now', 'localtime') WHERE id = ?1",
+            params![id_estudio],
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        Ok(String::new())
+    }
 }
 
 pub fn eliminar_estudio_banco_db(db_path: &PathBuf, id: i64) -> Result<usize, String> {
@@ -323,7 +452,7 @@ pub fn eliminar_estudio_banco_db(db_path: &PathBuf, id: i64) -> Result<usize, St
     Ok(n)
 }
 
-fn sanitizar_nombre_archivo(texto: &str) -> String {
+pub fn sanitizar_nombre_archivo(texto: &str) -> String {
     let mut out = String::new();
     for ch in texto.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -364,12 +493,13 @@ pub fn exportar_estudio_scn(
     let req = calcular_requisitos_datos(&estudio.configuracion);
     let archivo = ArchivoSCN {
         formato: "SENA-CENSAL-SCN".to_string(),
-        version: "1.0".to_string(),
+        version: "1.1".to_string(),
         exportado_en: estudio.actualizado_en.clone(),
         metadatos: MetadatosSCN {
             nombre: estudio.nombre.clone(),
             autor: estudio.autor.clone(),
             descripcion: estudio.descripcion.clone(),
+            serie_id: estudio.serie_id.clone(),
         },
         configuracion: estudio.configuracion.clone(),
         requisitos_datos: req,
@@ -424,6 +554,7 @@ pub fn importar_estudio_scn_db(
             nombre: parsed.metadatos.nombre,
             autor: parsed.metadatos.autor,
             descripcion: parsed.metadatos.descripcion,
+            serie_id: parsed.metadatos.serie_id,
             configuracion: parsed.configuracion,
         },
     )
@@ -493,7 +624,6 @@ fn saic_listo_en_bd(
         )
         .unwrap_or(0);
 
-    // Si ya se descargó el paquete completo estatal (>= 30 claves 31-33), está listo
     if distintas >= 30 {
         return true;
     }
@@ -501,7 +631,6 @@ fn saic_listo_en_bd(
         return false;
     }
 
-    // Si hay descarga parcial antigua, verificar que al menos existan todas las claves pedidas + padres
     for cod in codigos_necesarios {
         let existe: usize = conn
             .query_row(
@@ -560,8 +689,6 @@ fn cpv_listo_en_bd(
     count > 0
 }
 
-/// Verifica y descarga automáticamente todos los insumos (Catálogo Geo, SAIC y CPV)
-/// necesarios para reproducir un estudio guardado en el Banco de Análisis.
 pub async fn preparar_datos_estudio<F>(
     db_path: &PathBuf,
     estudio_id: i64,
@@ -602,7 +729,6 @@ where
     let mut omitidas_en_bd = 0usize;
     let mut advertencias: Vec<String> = Vec::new();
 
-    // 1. Verificar Catálogo de Entidades
     paso_actual += 1;
     if !catalogo_entidades_poblado(db_path) {
         on_progress(ProgresoPreparacionBanco {
@@ -623,7 +749,6 @@ where
         omitidas_en_bd += 1;
     }
 
-    // 2. Verificar Catálogo de Municipios por entidad requerida
     for ent in &ents_no_nac {
         paso_actual += 1;
         if !entidad_tiene_municipios_en_catalogo(db_path, ent) {
@@ -646,7 +771,6 @@ where
         }
     }
 
-    // 3. Descargar paquetes SAIC faltantes para el periodo económico del estudio
     for ent in &req.entidades_saic {
         paso_actual += 1;
         let nom_ent = nombre_entidad_en_bd(db_path, ent);
@@ -682,7 +806,10 @@ where
         {
             Ok(filas) => {
                 if let Err(e) = db::insertar_lote_saic(db_path, &filas) {
-                    advertencias.push(format!("Error SQLite SAIC {} CE {}: {}", ent, req.periodo_saic, e));
+                    advertencias.push(format!(
+                        "Error SQLite SAIC {} CE {}: {}",
+                        ent, req.periodo_saic, e
+                    ));
                 } else {
                     descargas_realizadas += 1;
                 }
@@ -693,7 +820,6 @@ where
         }
     }
 
-    // 4. Descargar archivos CPV faltantes (2 censos más próximos para CAGR)
     let noop_step = |_n: u8, _nom: &str, _est: &str, _det: String| {};
 
     for ent in &req.entidades_cpv {

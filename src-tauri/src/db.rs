@@ -229,6 +229,7 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
             autor TEXT NOT NULL DEFAULT '',
             descripcion TEXT NOT NULL DEFAULT '',
             config_json TEXT NOT NULL,
+            serie_id TEXT NOT NULL DEFAULT '',
             creado_en DATETIME DEFAULT (datetime('now', 'localtime')),
             actualizado_en DATETIME DEFAULT (datetime('now', 'localtime'))
         );
@@ -244,6 +245,10 @@ pub fn init_db(db_path: &PathBuf) -> Result<()> {
     );
     let _ = conn.execute(
         "ALTER TABLE saic_economia ADD COLUMN personal_ocupado REAL NOT NULL DEFAULT 0.0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE banco_analisis ADD COLUMN serie_id TEXT NOT NULL DEFAULT ''",
         [],
     );
 

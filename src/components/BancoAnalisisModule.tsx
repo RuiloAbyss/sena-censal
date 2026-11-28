@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { RegistroBancoAnalisis } from "../types";
@@ -9,6 +9,7 @@ interface Props {
     estudio: RegistroBancoAnalisis,
     advertencias: string[]
   ) => void;
+  onGraficarEstudios: (estudioIds: number[]) => void;
 }
 
 interface RespuestaExportacionSCN {
@@ -31,7 +32,12 @@ interface ResultadoPreparacionBanco {
   advertencias: string[];
 }
 
-export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
+const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
+
+export default function BancoAnalisisModule({
+  onEjecutarEstudio,
+  onGraficarEstudios,
+}: Props) {
   const [estudios, setEstudios] = useState<RegistroBancoAnalisis[]>([]);
   const [cargando, setCargando] = useState(false);
   const [busqueda, setBusqueda] = useState("");
@@ -44,6 +50,16 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
   const [forzarRedescarga, setForzarRedescarga] = useState(false);
   const [progresoPrep, setProgresoPrep] =
     useState<ProgresoPreparacionBanco | null>(null);
+
+  // Estado para replicar en otro periodo
+  const [replicandoId, setReplicandoId] = useState<number | null>(null);
+  const [periodoReplica, setPeriodoReplica] = useState<number>(2019);
+  const [nombreReplica, setNombreReplica] = useState<string>("");
+  const [creandoReplica, setCreandoReplica] = useState(false);
+
+  // Estado para vincular manualmente con otro estudio
+  const [vinculandoId, setVinculandoId] = useState<number | null>(null);
+  const [destinoVinculoId, setDestinoVinculoId] = useState<string>("");
 
   const inputFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -75,6 +91,24 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
     };
   }, []);
 
+  // Mapa de series: serie_id -> lista ordenada por periodo económico
+  const seriesMapa = useMemo(() => {
+    const mapa = new Map<string, RegistroBancoAnalisis[]>();
+    for (const est of estudios) {
+      if (!est.serie_id) continue;
+      const arr = mapa.get(est.serie_id) || [];
+      arr.push(est);
+      mapa.set(est.serie_id, arr);
+    }
+    for (const arr of mapa.values()) {
+      arr.sort(
+        (a, b) =>
+          a.configuracion.periodo_economico - b.configuracion.periodo_economico
+      );
+    }
+    return mapa;
+  }, [estudios]);
+
   async function handleImportarArchivo(
     ev: React.ChangeEvent<HTMLInputElement>
   ) {
@@ -93,7 +127,7 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
         { contenido }
       );
       setInfoMsg(
-        `Estudio "${importado.nombre}" importado correctamente desde ${file.name}. Ya puedes ejecutarlo.`
+        `Estudio "${importado.nombre}" importado correctamente desde ${file.name}.`
       );
       await cargarEstudios();
     } catch (e) {
@@ -129,6 +163,77 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
     try {
       await invoke("eliminar_banco_analisis", { id: estudio.id });
       setInfoMsg(`Estudio "${estudio.nombre}" eliminado del Banco.`);
+      await cargarEstudios();
+    } catch (e) {
+      setErrorMsg(String(e));
+    }
+  }
+
+  function abrirPanelReplica(est: RegistroBancoAnalisis) {
+    setVinculandoId(null);
+    if (replicandoId === est.id) {
+      setReplicandoId(null);
+      return;
+    }
+    const usadosEnSerie = new Set(
+      est.serie_id
+        ? (seriesMapa.get(est.serie_id) || []).map(
+            (x) => x.configuracion.periodo_economico
+          )
+        : [est.configuracion.periodo_economico]
+    );
+    const sugerido =
+      PERIODOS_SAIC.find((p) => !usadosEnSerie.has(p)) ||
+      (est.configuracion.periodo_economico === 2024 ? 2004 : 2024);
+
+    setReplicandoId(est.id);
+    setPeriodoReplica(sugerido);
+    setNombreReplica("");
+  }
+
+  async function handleConfirmarReplica(est: RegistroBancoAnalisis) {
+    setErrorMsg("");
+    setInfoMsg("");
+    setCreandoReplica(true);
+    try {
+      const nuevo = await invoke<RegistroBancoAnalisis>(
+        "replicar_banco_analisis_periodo",
+        {
+          solicitud: {
+            id_origen: est.id,
+            nuevo_periodo_economico: periodoReplica,
+            nuevo_nombre: nombreReplica.trim() || null,
+          },
+        }
+      );
+      setInfoMsg(
+        `Versión "${nuevo.nombre}" creada para CE ${periodoReplica} y vinculada en la serie ${nuevo.serie_id}.`
+      );
+      setReplicandoId(null);
+      setNombreReplica("");
+      await cargarEstudios();
+    } catch (e) {
+      setErrorMsg(String(e));
+    } finally {
+      setCreandoReplica(false);
+    }
+  }
+
+  async function handleVincularEstudio(idOrigen: number, idDestino: number | null) {
+    setErrorMsg("");
+    setInfoMsg("");
+    try {
+      const sid = await invoke<string>("vincular_estudios_banco", {
+        idEstudio: idOrigen,
+        idDestino,
+      });
+      setInfoMsg(
+        sid
+          ? `Estudio vinculado correctamente en la serie ${sid}.`
+          : "Estudio desvinculado de su serie temporal."
+      );
+      setVinculandoId(null);
+      setDestinoVinculoId("");
       await cargarEstudios();
     } catch (e) {
       setErrorMsg(String(e));
@@ -171,23 +276,23 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
       e.nombre.toLowerCase().includes(q) ||
       e.autor.toLowerCase().includes(q) ||
       e.descripcion.toLowerCase().includes(q) ||
+      e.serie_id.toLowerCase().includes(q) ||
       e.configuracion.codigos_scian.some((c) => c.toLowerCase().includes(q))
     );
   });
 
   return (
     <div className="space-y-5">
-      {/* Cabecera */}
       <div className="bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
             <h2 className="text-sm font-bold text-white">
-              Banco de Análisis Científicos (.scn)
+              Banco de Análisis Científicos (.scn) y Series Multi-Periodo
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Guarda, comparte e importa configuraciones completas de estudios.
-              Al ejecutar un estudio, SENA-Censal descarga automáticamente los
-              datos CPV y SAIC faltantes y abre los resultados.
+              Guarda, replica en otros censos económicos, vincula series
+              longitudinales y comparte archivos <code>.scn</code>. Al ejecutar,
+              se descargan automáticamente los datos faltantes.
             </p>
           </div>
 
@@ -264,7 +369,6 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
           </div>
         )}
 
-        {/* Progreso en vivo al preparar datos antes de ejecutar */}
         {ejecutandoId !== null && progresoPrep && (
           <div className="p-4 rounded-lg bg-[#0B0F17] border border-cyan-500/40 space-y-2.5">
             <div className="flex items-center justify-between text-xs">
@@ -296,13 +400,12 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
           </div>
         )}
 
-        {/* Buscador */}
         <div className="flex items-center justify-between gap-3">
           <input
             type="text"
             value={busqueda}
             onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Buscar por nombre, autor, descripción o clave SCIAN..."
+            placeholder="Buscar por nombre, autor, serie, descripción o clave SCIAN..."
             className="flex-1 bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
           />
           <span className="text-xs font-mono text-slate-400 shrink-0">
@@ -311,7 +414,6 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
         </div>
       </div>
 
-      {/* Lista de estudios guardados */}
       {cargando ? (
         <div className="bg-[#111726] border border-slate-800 rounded-lg p-10 text-center text-xs font-mono text-slate-400">
           Cargando Banco de Análisis...
@@ -323,9 +425,8 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
           </div>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
             Configura un análisis en <strong>3. Análisis Regional</strong> y
-            pulsa <strong>Guardar en Banco</strong>, o haz clic en{" "}
-            <strong>Importar .scn</strong> para cargar el estudio de otro
-            investigador.
+            pulsa <strong>Guardar en Banco (.scn)</strong>, o importa un archivo{" "}
+            <code>.scn</code>.
           </p>
         </div>
       ) : (
@@ -336,11 +437,16 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
             const anioDem = cfg.usar_anio_fiscal
               ? cfg.periodo_economico - 1
               : cfg.periodo_economico;
+            const hermanos = est.serie_id
+              ? seriesMapa.get(est.serie_id) || [est]
+              : [est];
+            const tieneSerie = hermanos.length > 1;
+            const otrosEstudios = estudios.filter((o) => o.id !== est.id);
 
             return (
               <div
                 key={est.id}
-                className="bg-[#111726] border border-slate-800 hover:border-slate-700 rounded-lg p-4 flex flex-col justify-between gap-4 transition"
+                className="bg-[#111726] border border-slate-800 hover:border-slate-700 rounded-lg p-4 flex flex-col justify-between gap-3.5 transition"
               >
                 <div className="space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
@@ -360,9 +466,16 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
                       </div>
                     </div>
 
-                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono font-bold text-emerald-300 shrink-0">
-                      CE {cfg.periodo_economico} (PTE {anioDem})
-                    </span>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono font-bold text-emerald-300">
+                        CE {cfg.periodo_economico} (PTE {anioDem})
+                      </span>
+                      {est.serie_id && (
+                        <span className="px-2 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/40 text-[10px] font-mono text-indigo-200">
+                          {est.serie_id} • {hermanos.length} periodo(s)
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {est.descripcion && (
@@ -371,7 +484,26 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
                     </p>
                   )}
 
-                  {/* Resumen técnico de parámetros */}
+                  {tieneSerie && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono bg-indigo-950/30 border border-indigo-500/30 rounded px-2.5 py-1.5 text-indigo-200">
+                      <span className="text-indigo-300 font-bold">
+                        Periodos vinculados:
+                      </span>
+                      {hermanos.map((h) => (
+                        <span
+                          key={h.id}
+                          className={`px-1.5 py-0.5 rounded ${
+                            h.id === est.id
+                              ? "bg-indigo-500 text-white font-bold"
+                              : "bg-slate-900 text-slate-300"
+                          }`}
+                        >
+                          CE {h.configuracion.periodo_economico}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 bg-[#0B0F17] border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono">
                     <div>
                       <span className="text-slate-500">Regiones:</span>{" "}
@@ -407,40 +539,182 @@ export default function BancoAnalisisModule({ onEjecutarEstudio }: Props) {
                       </strong>
                     </div>
                   </div>
+
+                  {/* Panel desplegable: Replicar en otro periodo */}
+                  {replicandoId === est.id && (
+                    <div className="p-3 rounded-lg bg-[#0B0F17] border border-indigo-500/40 space-y-2.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-indigo-300 uppercase">
+                          Replicar en otro periodo económico (vinculado)
+                        </span>
+                        <button
+                          onClick={() => setReplicandoId(null)}
+                          className="text-slate-400 hover:text-white"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {PERIODOS_SAIC.map((per) => {
+                          const activo = periodoReplica === per;
+                          return (
+                            <button
+                              key={per}
+                              onClick={() => setPeriodoReplica(per)}
+                              className={`px-2.5 py-1 rounded border text-xs font-mono transition ${
+                                activo
+                                  ? "bg-indigo-600 border-indigo-400 text-white font-bold"
+                                  : "bg-[#111726] border-slate-800 text-slate-400 hover:border-slate-700"
+                              }`}
+                            >
+                              CE {per}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={nombreReplica}
+                          onChange={(e) => setNombreReplica(e.target.value)}
+                          placeholder={`Nombre opcional (auto: ... — CE ${periodoReplica})`}
+                          className="flex-1 bg-[#111726] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white"
+                        />
+                        <button
+                          onClick={() => handleConfirmarReplica(est)}
+                          disabled={creandoReplica}
+                          className="px-3 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-bold shrink-0"
+                        >
+                          {creandoReplica ? "Creando..." : "Crear versión"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Panel desplegable: Vincular con otro estudio existente */}
+                  {vinculandoId === est.id && (
+                    <div className="p-3 rounded-lg bg-[#0B0F17] border border-cyan-500/40 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-cyan-300 uppercase">
+                          Relacionar con otra versión del Banco
+                        </span>
+                        <button
+                          onClick={() => setVinculandoId(null)}
+                          className="text-slate-400 hover:text-white"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          value={destinoVinculoId}
+                          onChange={(e) => setDestinoVinculoId(e.target.value)}
+                          className="flex-1 min-w-[180px] bg-[#111726] border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white"
+                        >
+                          <option value="">
+                            -- Elegir estudio para vincular --
+                          </option>
+                          {otrosEstudios.map((o) => (
+                            <option key={o.id} value={String(o.id)}>
+                              {o.nombre} (CE {o.configuracion.periodo_economico}
+                              )
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          onClick={() =>
+                            handleVincularEstudio(
+                              est.id,
+                              Number(destinoVinculoId)
+                            )
+                          }
+                          disabled={!destinoVinculoId}
+                          className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white text-xs font-bold"
+                        >
+                          Vincular
+                        </button>
+                        {est.serie_id && (
+                          <button
+                            onClick={() => handleVincularEstudio(est.id, null)}
+                            className="px-2.5 py-1.5 rounded bg-rose-950/40 border border-rose-500/40 text-rose-200 text-xs"
+                          >
+                            Desvincular
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={() => abrirPanelReplica(est)}
+                      disabled={ejecutandoId !== null}
+                      className="px-2.5 py-1.5 rounded bg-indigo-600/20 border border-indigo-500/40 hover:bg-indigo-600/35 disabled:opacity-40 text-[11px] font-mono text-indigo-200"
+                    >
+                      Replicar periodo
+                    </button>
+
+                    {otrosEstudios.length > 0 && (
+                      <button
+                        onClick={() => {
+                          setReplicandoId(null);
+                          setVinculandoId(
+                            vinculandoId === est.id ? null : est.id
+                          );
+                        }}
+                        disabled={ejecutandoId !== null}
+                        className="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-[11px] font-mono text-slate-300"
+                      >
+                        Relacionar
+                      </button>
+                    )}
+
                     <button
                       onClick={() => handleExportarScn(est.id)}
                       disabled={ejecutandoId !== null}
-                      className="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-xs font-mono text-cyan-300 flex items-center gap-1"
+                      className="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-[11px] font-mono text-cyan-300 flex items-center gap-1"
                     >
-                      <DownloadIcon className="w-3.5 h-3.5" />
-                      <span>Exportar .scn</span>
+                      <DownloadIcon className="w-3 h-3" />
+                      <span>.scn</span>
                     </button>
 
                     <button
                       onClick={() => handleEliminar(est)}
                       disabled={ejecutandoId !== null}
-                      className="px-2.5 py-1.5 rounded bg-rose-950/30 border border-rose-500/30 hover:bg-rose-950/60 disabled:opacity-40 text-xs text-rose-300"
+                      className="px-2 py-1.5 rounded bg-rose-950/30 border border-rose-500/30 hover:bg-rose-950/60 disabled:opacity-40 text-[11px] text-rose-300"
                     >
                       Eliminar
                     </button>
                   </div>
 
-                  <button
-                    onClick={() => handleEjecutar(est)}
-                    disabled={ejecutandoId !== null}
-                    className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow"
-                  >
-                    <CheckCircleIcon className="w-3.5 h-3.5" />
-                    <span>
-                      {enEjecucion
-                        ? "Preparando datos..."
-                        : "Ejecutar estudio"}
-                    </span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() =>
+                        onGraficarEstudios(hermanos.map((h) => h.id))
+                      }
+                      disabled={ejecutandoId !== null}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-600/25 border border-cyan-500/50 hover:bg-cyan-600/40 disabled:opacity-40 text-cyan-200 text-xs font-bold"
+                    >
+                      {tieneSerie
+                        ? `Graficar (${hermanos.length})`
+                        : "Graficar"}
+                    </button>
+
+                    <button
+                      onClick={() => handleEjecutar(est)}
+                      disabled={ejecutandoId !== null}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+                    >
+                      <CheckCircleIcon className="w-3.5 h-3.5" />
+                      <span>
+                        {enEjecucion ? "Preparando..." : "Ejecutar"}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
             );

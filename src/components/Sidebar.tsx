@@ -30,11 +30,16 @@ export default function Sidebar({
     {
       id: "BANCO",
       titulo: "4. Banco de Análisis",
-      sub: "Estudios Guardados (.scn)",
+      sub: "Estudios & Series (.scn)",
+    },
+    {
+      id: "GRAFICOS",
+      titulo: "5. Generador de Gráficos",
+      sub: "Imágenes HD & Multi-Periodo",
     },
     {
       id: "CONFIGURACION",
-      titulo: "5. Configuración",
+      titulo: "6. Configuración",
       sub: "Mantenimiento y Limpieza BD",
     },
   ];

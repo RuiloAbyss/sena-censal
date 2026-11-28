@@ -7,10 +7,11 @@ pub mod export_excel;
 pub mod geo;
 pub mod saic;
 
+
 use analisis::{OpcionesAnalisis, ResultadoAnalisisCAGR, SolicitudAnalisisCAGR};
 use banco::{
     ProgresoPreparacionBanco, RegistroBancoAnalisis, RespuestaExportacionSCN,
-    ResultadoPreparacionBanco, SolicitudGuardarBanco,
+    ResultadoPreparacionBanco, SolicitudGuardarBanco, SolicitudReplicarPeriodo,
 };
 use cpv::{PasoDepuracion, SolicitudDescargaCPV};
 use db::{
@@ -679,6 +680,104 @@ async fn encolar_descarga_saic(
 // === BANCO DE ANÁLISIS (.scn) ===
 
 #[tauri::command]
+fn decodificar_base64_puro(entrada: &str) -> Result<Vec<u8>, String> {
+    let limpio = entrada
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(entrada);
+
+    let mut salida = Vec::with_capacity((limpio.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for byte in limpio.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("Cadena Base64 inválida al guardar la imagen.".into()),
+        };
+
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            salida.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+
+    Ok(salida)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RespuestaGuardarImagen {
+    pub ruta_archivo: String,
+    pub nombre_archivo: String,
+    pub tamano_kb: usize,
+}
+
+#[tauri::command]
+fn replicar_banco_analisis_periodo(
+    solicitud: SolicitudReplicarPeriodo,
+    state: State<'_, AppState>,
+) -> Result<RegistroBancoAnalisis, String> {
+    banco::replicar_estudio_periodo_db(&state.db_path, solicitud)
+}
+
+#[tauri::command]
+fn vincular_estudios_banco(
+    id_estudio: i64,
+    id_destino: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    banco::vincular_estudio_serie_db(&state.db_path, id_estudio, id_destino)
+}
+
+#[tauri::command]
+fn guardar_imagen_grafico(
+    nombre_base: String,
+    data_base64: String,
+    app: AppHandle,
+) -> Result<RespuestaGuardarImagen, String> {
+    let bytes = decodificar_base64_puro(&data_base64)?;
+    if bytes.len() < 64 || !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Err("Los datos recibidos no corresponden a una imagen PNG válida.".into());
+    }
+
+    let base_dir = app
+        .path()
+        .download_dir()
+        .or_else(|_| app.path().desktop_dir())
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|e| format!("No se pudo ubicar la carpeta de descargas: {}", e))?;
+
+    let carpeta = base_dir.join("SENA-Censal").join("graficos");
+    std::fs::create_dir_all(&carpeta)
+        .map_err(|e| format!("No se pudo crear la carpeta de gráficos: {}", e))?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let slug = banco::sanitizar_nombre_archivo(&nombre_base);
+    let nombre_archivo = format!("{}_{}.png", slug, ts);
+    let ruta = carpeta.join(&nombre_archivo);
+
+    std::fs::write(&ruta, &bytes)
+        .map_err(|e| format!("No se pudo guardar la imagen PNG: {}", e))?;
+
+    Ok(RespuestaGuardarImagen {
+        ruta_archivo: ruta.to_string_lossy().to_string(),
+        nombre_archivo,
+        tamano_kb: bytes.len() / 1024,
+    })
+}
+
+#[tauri::command]
 fn listar_banco_analisis(state: State<'_, AppState>) -> Result<Vec<RegistroBancoAnalisis>, String> {
     banco::listar_banco_analisis_db(&state.db_path)
 }
@@ -1097,6 +1196,9 @@ pub fn run() {
             listar_banco_analisis,
             guardar_en_banco_analisis,
             eliminar_banco_analisis,
+            replicar_banco_analisis_periodo,
+            vincular_estudios_banco,
+            guardar_imagen_grafico,
             exportar_analisis_scn,
             importar_analisis_scn,
             preparar_datos_banco_analisis,

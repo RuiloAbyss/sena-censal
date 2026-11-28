@@ -3,6 +3,7 @@ export type VistaMenu =
   | "CONSULTA"
   | "ANALISIS"
   | "BANCO"
+  | "GRAFICOS"
   | "CONFIGURACION";
 
 export interface ConfiguracionAnalisisSCN {
@@ -22,6 +23,7 @@ export interface RegistroBancoAnalisis {
   nombre: string;
   autor: string;
   descripcion: string;
+  serie_id: string;
   creado_en: string;
   actualizado_en: string;
   configuracion: ConfiguracionAnalisisSCN;
@@ -29,10 +31,9 @@ export interface RegistroBancoAnalisis {
   periodos_cpv_requeridos: number[];
 }
 
-export interface SolicitudEjecucionEstudio {
-  estudio: RegistroBancoAnalisis;
+export interface SolicitudGraficoEstudio {
+  estudioIds: number[];
   nonce: number;
-  advertencias?: string[];
 }
 
 export interface EntidadGeo {

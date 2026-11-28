@@ -8,8 +8,10 @@ import {
   MunicipioGeo,
   RegistroBancoAnalisis,
   SolicitudEjecucionEstudio,
+  SolicitudGraficoEstudio,
   VistaMenu,
 } from "./types";
+import GraficosModule from "./components/GraficosModule";
 import AnalisisModule from "./components/AnalisisModule";
 import BancoAnalisisModule from "./components/BancoAnalisisModule";
 import Sidebar from "./components/Sidebar";
@@ -38,6 +40,17 @@ export default function App() {
   const [versionDatos, setVersionDatos] = useState<number>(0);
   const [estudioPendiente, setEstudioPendiente] =
     useState<SolicitudEjecucionEstudio | null>(null);
+
+  const [solicitudGrafico, setSolicitudGrafico] =
+    useState<SolicitudGraficoEstudio | null>(null);
+
+  function handleGraficarDesdeBanco(estudioIds: number[]) {
+    setSolicitudGrafico({
+      estudioIds,
+      nonce: Date.now(),
+    });
+    setVistaActiva("GRAFICOS");
+  }
 
   const [estadoHud, setEstadoHud] = useState<EstadoHUD>({
     tareas: [],
@@ -470,6 +483,12 @@ export default function App() {
           ) : vistaActiva === "BANCO" ? (
             <BancoAnalisisModule
               onEjecutarEstudio={handleEjecutarDesdeBanco}
+              onGraficarEstudios={handleGraficarDesdeBanco}
+            />
+          ) : vistaActiva === "GRAFICOS" ? (
+            <GraficosModule
+              solicitudInicial={solicitudGrafico}
+              onSolicitudConsumida={() => setSolicitudGrafico(null)}
             />
           ) : (
             <ConfigModule />
