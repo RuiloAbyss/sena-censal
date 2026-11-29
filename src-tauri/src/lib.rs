@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{image::Image, AppHandle, Emitter, Manager, State};
 
 static TASK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1172,6 +1172,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))
+                    .expect("Error cargando el icono de la ventana");
+                window
+                    .set_icon(icon)
+                    .expect("Error asignando el icono de la ventana");
+            }
+
             let app_dir = app
                 .path()
                 .app_data_dir()
