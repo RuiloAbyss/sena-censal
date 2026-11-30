@@ -219,11 +219,11 @@ export default function AnalisisModule({
       setUltimaExportacion(null);
       setEstudioCargadoInfo({ nombre: estudio.nombre, advertencias });
 
-      // 1. Recargar opciones desde SQLite para reflejar datos recién descargados
+      // Recargar opciones desde SQLite para reflejar datos recién descargados
       await cargarOpciones(true);
       if (cancelado) return;
 
-      // 2. Aplicar todas las configuraciones del estudio como si fueran manuales
+      // Aplicar todas las configuraciones del estudio como si fueran manuales
       setPeriodoEconomico(cfg.periodo_economico);
       setUsarAnioFiscal(cfg.usar_anio_fiscal);
       setIndicadorCpv(cfg.indicador_cpv);
@@ -238,7 +238,7 @@ export default function AnalisisModule({
       setAutorEstudio(estudio.autor);
       setDescripcionEstudio(estudio.descripcion);
 
-      // 3. Ejecutar análisis automáticamente y saltar a resultados
+      // Ejecutar análisis automáticamente y saltar a resultados
       setCalculando(true);
       try {
         const res = await invoke<ResultadoAnalisisCAGR>(
@@ -721,7 +721,7 @@ export default function AnalisisModule({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-4 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              1. Periodo Económico (SAIC)
+              Periodo Económico (SAIC)
             </div>
             {opciones.periodos_saic.length === 0 ? (
               <div className="text-xs text-amber-300 font-mono">
@@ -765,7 +765,7 @@ export default function AnalisisModule({
 
           <div className="lg:col-span-5 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              2. Base Demográfica (PTE) y Referencia
+              Base Demográfica (PTE) y Referencia
             </div>
             <div className="flex flex-wrap gap-1.5">
               {BASES_DEMOGRAFICAS.map((b) => {
@@ -807,7 +807,7 @@ export default function AnalisisModule({
 
           <div className="lg:col-span-3 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              3. Industria Padre (Ti / Ei)
+              Industria Padre (Ti / Ei)
             </div>
             <div className="space-y-1.5">
               <label
@@ -862,7 +862,7 @@ export default function AnalisisModule({
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                4. Estados / Municipios Participantes ({regionesSel.length} sel.)
+                Estados / Municipios Participantes ({regionesSel.length} sel.)
               </h3>
               <div className="flex flex-wrap items-center gap-1">
                 <button
@@ -988,7 +988,7 @@ export default function AnalisisModule({
           <div className="lg:col-span-6 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                5. Industrias Objetivo SCIAN ({industriasSel.length} sel.)
+                Industrias Objetivo SCIAN ({industriasSel.length} sel.)
               </h3>
               <div className="flex items-center gap-1">
                 {[0, 2, 3, 4, 5, 6].map((n) => (
@@ -1260,7 +1260,7 @@ export default function AnalisisModule({
                     : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
                 }`}
               >
-                1. Tabla de Especialización y Clústeres (
+                Tabla de Especialización y Clústeres (
                 {filasClustersFiltradas.length})
               </button>
               <button
@@ -1271,7 +1271,7 @@ export default function AnalisisModule({
                     : "bg-[#0B0F17] border-slate-800 text-slate-400 hover:border-slate-700"
                 }`}
               >
-                2. Extrapolación Poblacional CAGR ({filasCagrFiltradas.length})
+                Extrapolación Poblacional CAGR ({filasCagrFiltradas.length})
               </button>
             </div>
 

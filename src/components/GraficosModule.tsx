@@ -1250,12 +1250,12 @@ export default function GraficosModule({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-5 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              1. Estudio del Banco de Análisis
+              Estudio del Banco de Análisis
             </div>
             {estudios.length === 0 ? (
               <div className="text-xs text-slate-400">
                 Guarda primero un estudio en{" "}
-                <strong>3. Análisis Regional</strong> para graficarlo aquí.
+                <strong>Análisis Regional</strong> para graficarlo aquí.
               </div>
             ) : (
               <>
@@ -1313,7 +1313,7 @@ export default function GraficosModule({
 
           <div className="lg:col-span-7 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-3">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              2. Tipo de Gráfico, Variable y Estilo
+              Tipo de Gráfico, Variable y Estilo
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
@@ -1494,7 +1494,7 @@ export default function GraficosModule({
         <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              3. Editar Regiones ({datosGrafico.length} visibles)
+              Editar Regiones ({datosGrafico.length} visibles)
             </h3>
             <label className="flex items-center gap-1.5 text-[11px] text-emerald-300 cursor-pointer">
               <input

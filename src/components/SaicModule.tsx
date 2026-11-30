@@ -77,17 +77,6 @@ export default function SaicModule({
             Censos Económicos SAIC — Datos Abiertos INEGI (Sector{" "}
             <span className="text-emerald-400 font-mono">31-33</span> completo)
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Entidad seleccionada:{" "}
-            <strong className="text-emerald-400 font-mono">
-              {cveEnt} - {nomEnt}
-            </strong>
-            . Descarga directa desde{" "}
-            <code className="text-cyan-400 font-mono">
-              conjunto_de_datos_ce_{"{estado}"}_{"{año}"}_csv.zip
-            </code>{" "}
-            con todos los municipios y todas las claves 31-33 (2 a 6 dígitos).
-          </p>
         </div>
 
         <button

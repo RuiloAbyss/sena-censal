@@ -314,13 +314,6 @@ export default function App() {
                       ))}
                     </select>
 
-                    {vistaActiva === "DESCARGAR" && (
-                      <span className="text-xs text-emerald-300 font-mono bg-emerald-950/30 border border-emerald-500/30 px-3 py-1.5 rounded-lg">
-                        Descarga completa: estado + todos sus municipios + todos
-                        los indicadores
-                      </span>
-                    )}
-
                     {vistaActiva === "CONSULTA" && cveEntActiva !== "00" && (
                       <div className="flex flex-wrap items-center gap-4 ml-2">
                         <label className="flex items-center gap-2 text-xs text-emerald-300 font-medium cursor-pointer bg-emerald-950/30 border border-emerald-500/30 px-3 py-1.5 rounded-lg">

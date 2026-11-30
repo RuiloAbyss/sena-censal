@@ -302,7 +302,7 @@ export default function QueryBuilderModule({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                1. Años Censales CPV
+                Años Censales CPV
               </h3>
               <button
                 onClick={() =>
@@ -346,7 +346,7 @@ export default function QueryBuilderModule({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                2. Indicadores Demográficos
+                Indicadores Demográficos
               </h3>
               <button
                 onClick={() =>
@@ -537,7 +537,7 @@ export default function QueryBuilderModule({
       <div className="lg:col-span-4 bg-[#111726] border border-slate-800 rounded-lg p-5 space-y-4">
         <div className="space-y-2">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200 border-b border-slate-800 pb-2">
-            1. Periodo Censal SAIC (31-33)
+            Periodo Censal SAIC (31-33)
           </h3>
           <div className="grid grid-cols-2 gap-1.5">
             <button
@@ -572,7 +572,7 @@ export default function QueryBuilderModule({
         <div className="space-y-2">
           <div className="flex items-center justify-between border-b border-slate-800 pb-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              2. Nivel / Subclaves 31-33
+              Nivel / Subclaves 31-33
             </h3>
             {clavesScianSel.length > 0 && (
               <button

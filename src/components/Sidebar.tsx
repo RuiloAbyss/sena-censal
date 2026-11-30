@@ -14,32 +14,32 @@ export default function Sidebar({
   const menu: { id: VistaMenu; titulo: string; sub: string }[] = [
     {
       id: "DESCARGAR",
-      titulo: "1. Descargar Datos",
+      titulo: "Descargar Datos",
       sub: "INEGI • CPV & SAIC",
     },
     {
       id: "CONSULTA",
-      titulo: "2. Construir Consulta",
+      titulo: "Construir Consulta",
       sub: "Tablas Locales CPV & SAIC",
     },
     {
       id: "ANALISIS",
-      titulo: "3. Análisis Regional",
+      titulo: "Análisis Regional",
       sub: "CAGR • Clústeres Ks/Ki/Kc",
     },
     {
       id: "BANCO",
-      titulo: "4. Banco de Análisis",
+      titulo: "Banco de Análisis",
       sub: "Estudios & Series (.scn)",
     },
     {
       id: "GRAFICOS",
-      titulo: "5. Generador de Gráficos",
+      titulo: "Generador de Gráficos",
       sub: "Imágenes HD & Multi-Periodo",
     },
     {
       id: "CONFIGURACION",
-      titulo: "6. Configuración",
+      titulo: "Configuración",
       sub: "Mantenimiento y Limpieza BD",
     },
   ];

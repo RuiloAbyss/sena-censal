@@ -180,14 +180,6 @@ export default function CpvModule({
           <h2 className="text-sm font-bold text-white">
             Censos de Población y Vivienda (CPV — Archivos Oficiales INEGI)
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Entidad seleccionada:{" "}
-            <strong className="text-emerald-400 font-mono">
-              {cveEnt} - {nomEnt}
-            </strong>
-            . Descarga directa sin BISE con estado, todos los municipios,
-            totales por sexo y los 21 rangos de edad.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">

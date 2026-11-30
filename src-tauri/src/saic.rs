@@ -833,7 +833,7 @@ fn parsear_zip_datos_abiertos(
     let mut periodos_set: HashSet<i32> = HashSet::new();
     let mut notas_parseo: Vec<String> = Vec::new();
 
-    // 1. Leer catálogos internos si existen
+    // Leer catálogos internos si existen
     for i in 0..archive.len() {
         let Ok(mut file) = archive.by_index(i) else {
             continue;

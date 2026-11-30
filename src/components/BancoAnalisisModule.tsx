@@ -424,7 +424,7 @@ export default function BancoAnalisisModule({
             No hay estudios guardados en el Banco de Análisis
           </div>
           <p className="text-xs text-slate-400 max-w-md mx-auto">
-            Configura un análisis en <strong>3. Análisis Regional</strong> y
+            Configura un análisis en <strong>Análisis Regional</strong> y
             pulsa <strong>Guardar en Banco (.scn)</strong>, o importa un archivo{" "}
             <code>.scn</code>.
           </p>

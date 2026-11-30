@@ -59,7 +59,7 @@ export default function ConfigModule() {
     setErrorPrueba("");
     try {
       await invoke("guardar_token_config", { token });
-      setMensajeGuardado("Token guardado correctamente en SQLite (app_config).");
+      setMensajeGuardado("Token guardado correctamente");
     } catch (e) {
       setErrorPrueba(String(e));
     }
@@ -142,7 +142,7 @@ export default function ConfigModule() {
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
         <div>
           <h2 className="text-base font-bold text-white">
-            4. Configuración y Mantenimiento de Base de Datos
+            Configuración y Mantenimiento de Base de Datos
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             Gestión de credencial INEGI BISE 2.0 y limpieza granular (por
