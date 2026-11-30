@@ -72,7 +72,7 @@ pub fn deducir_jerarquia_scian(codigo: &str) -> (u8, String) {
 
 fn abreviaturas_entidad(cve_ent: &str) -> &'static [&'static str] {
     match cve_ent.trim() {
-        "00" => &["nal", "eum", "nacional", "00"],
+        "00" => &["nac", "nal", "eum", "nacional", "00"],
         "01" => &["ags", "01"],
         "02" => &["bc", "bcn", "02"],
         "03" => &["bcs", "03"],
@@ -213,6 +213,13 @@ fn construir_cliente_inegi() -> Result<reqwest::Client, String> {
 fn construir_urls_candidatas_anio(cve_ent: &str, anio_paquete: i32) -> Vec<String> {
     let tags = abreviaturas_entidad(cve_ent);
     let mut urls = Vec::new();
+
+    if cve_ent.trim() == "00" && anio_paquete == 2019 {
+        urls.push(
+            "https://inegi.org.mx/contenidos/programas/ce/2024/datosabiertos/conjunto_de_datos_ce_nac_2019_csv.zip"
+                .to_string(),
+        );
+    }
 
     for tag in tags {
         urls.push(format!(

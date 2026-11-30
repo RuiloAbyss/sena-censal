@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { DestinoGeo, ItemCatalogoScian } from "../types";
-import { DownloadIcon } from "./Icons";
 
 interface Props {
   fuenteActiva: "CPV" | "SAIC";
@@ -265,33 +264,6 @@ export default function QueryBuilderModule({
     });
   }, [filasSaic, busquedaSaic, soloConValor]);
 
-  function exportarTablaCsv() {
-    let csv = "";
-    let filename = "";
-    if (fuenteActiva === "CPV") {
-      filename = `cpv_${cveEntActiva}.csv`;
-      csv = "CVEGEO,Municipio_Locacion,ID_Indicador,Indicador,Periodo,Valor\n";
-      for (const r of cpvFiltradasTexto) {
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${formatearIdIndicadorCpv(r.indicador_id)}","${r.indicador_nombre.replace(/"/g, '""')}",${r.periodo},${r.valor}\n`;
-      }
-    } else {
-      const sufPeriodo = periodoSaicActivo === 0 ? "todos" : periodoSaicActivo;
-      filename = `saic_31_33_${cveEntActiva}_${sufPeriodo}.csv`;
-      csv =
-        "CVEGEO,Municipio_Locacion,Codigo_SCIAN,Actividad_Economica,Periodo,Unidades_Economicas,Personal_Ocupado,Estatus\n";
-      for (const r of saicFiltradasTexto) {
-        csv += `"${r.cvegeo}","${r.nomgeo.replace(/"/g, '""')}","${r.codigo_scian}","${r.descripcion_scian.replace(/"/g, '""')}",${r.periodo},${r.unidades_economicas},${r.personal_ocupado},"${r.es_confidencial ? "Reservado Art.38" : "Publico"}"\n`;
-      }
-    }
-    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
   // ===========================================================================
   // VISTA 1: CONSULTA DINÁMICA CPV
   // ===========================================================================
@@ -448,14 +420,6 @@ export default function QueryBuilderModule({
                 placeholder="Buscar municipio o rango..."
                 className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-56"
               />
-              <button
-                onClick={exportarTablaCsv}
-                disabled={cpvFiltradasTexto.length === 0}
-                className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 disabled:opacity-40 text-xs text-emerald-300 flex items-center gap-1.5"
-              >
-                <DownloadIcon className="w-3.5 h-3.5" />
-                <span>CSV</span>
-              </button>
             </div>
           </div>
 
@@ -667,15 +631,6 @@ export default function QueryBuilderModule({
               placeholder="Buscar municipio o clave..."
               className="bg-[#0B0F17] border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-48"
             />
-
-            <button
-              onClick={exportarTablaCsv}
-              disabled={saicFiltradasTexto.length === 0}
-              className="px-3 py-1.5 rounded bg-emerald-600/20 border border-emerald-500/40 hover:bg-emerald-600/30 disabled:opacity-40 text-xs text-emerald-300 flex items-center gap-1.5"
-            >
-              <DownloadIcon className="w-3.5 h-3.5" />
-              <span>CSV</span>
-            </button>
           </div>
         </div>
 
@@ -752,7 +707,7 @@ export default function QueryBuilderModule({
                     </td>
                     <td className="p-2.5 text-center">
                       {r.es_confidencial ? (
-                        <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        <span className="inline-block whitespace-nowrap px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           Art. 38
                         </span>
                       ) : r.unidades_economicas > 0 ||

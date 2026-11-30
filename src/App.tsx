@@ -245,14 +245,14 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#070A10] text-slate-100 flex">
+    <div className="flex h-screen overflow-hidden bg-[#070A10] text-slate-100">
       <Sidebar
         vistaActiva={vistaActiva}
         onChangeVista={setVistaActiva}
         resumenBd={estadoHud.resumen_bd}
       />
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Topbar superior */}
         <header className="h-14 border-b border-slate-800 bg-[#0B0F17] px-6 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
@@ -290,7 +290,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="flex-1 p-6 overflow-y-auto space-y-5">
+        <main className="min-h-0 flex-1 space-y-5 overflow-y-auto p-6">
           {(vistaActiva === "DESCARGAR" || vistaActiva === "CONSULTA") && (
             <>
               <div className="bg-[#111726] border border-slate-800 rounded-lg p-4 space-y-3">

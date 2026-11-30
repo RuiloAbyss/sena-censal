@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { RegistroBancoAnalisis, SolicitudEjecucionEstudio } from "../types";
 import { CheckCircleIcon, DownloadIcon, RefreshIcon } from "./Icons";
@@ -31,6 +37,17 @@ interface IndustriaOpcionAnalisis {
   codigo_scian: string;
   descripcion_scian: string;
   nivel: number;
+}
+
+interface NodoIndustriaAnalisis {
+  industria: IndustriaOpcionAnalisis;
+  hijos: NodoIndustriaAnalisis[];
+}
+
+interface NodoIndustriaVisible
+  extends Omit<NodoIndustriaAnalisis, "hijos"> {
+  hijos: NodoIndustriaVisible[];
+  seleccionable: boolean;
 }
 
 interface OpcionesAnalisis {
@@ -299,17 +316,163 @@ export default function AnalisisModule({
     [opciones.industrias, periodoEconomico]
   );
 
+  const industriasPorCodigo = useMemo(
+    () => new Map(industriasDelPeriodo.map((it) => [it.codigo_scian, it])),
+    [industriasDelPeriodo]
+  );
+
+  const arbolIndustrias = useMemo(() => {
+    const nodos = industriasDelPeriodo
+      .slice()
+      .sort(
+        (a, b) =>
+          a.nivel - b.nivel || a.codigo_scian.localeCompare(b.codigo_scian)
+      )
+      .map((industria) => ({ industria, hijos: [] as NodoIndustriaAnalisis[] }));
+    const nodosPorCodigo = new Map(
+      nodos.map((nodo) => [nodo.industria.codigo_scian, nodo])
+    );
+    const raices: NodoIndustriaAnalisis[] = [];
+
+    for (const nodo of nodos) {
+      const { codigo_scian: codigo, nivel } = nodo.industria;
+      if (codigo === "31-33") {
+        raices.push(nodo);
+        continue;
+      }
+
+      let padre: NodoIndustriaAnalisis | undefined;
+      for (let nivelPadre = nivel - 1; nivelPadre >= 2; nivelPadre -= 1) {
+        padre = nodosPorCodigo.get(codigo.slice(0, nivelPadre));
+        if (
+          !padre &&
+          nivelPadre === 2 &&
+          /^(31|32|33)/.test(codigo)
+        ) {
+          padre = nodosPorCodigo.get("31-33");
+        }
+        if (padre) break;
+      }
+
+      if (padre) {
+        padre.hijos.push(nodo);
+      } else {
+        raices.push(nodo);
+      }
+    }
+
+    return raices;
+  }, [industriasDelPeriodo]);
+
+  const industriasSeleccionadas = useMemo(
+    () =>
+      industriasSel.map((codigo) => ({
+        codigo,
+        descripcion: industriasPorCodigo.get(codigo)?.descripcion_scian,
+      })),
+    [industriasSel, industriasPorCodigo]
+  );
+
   const industriasVisibles = useMemo(() => {
     const q = busquedaIndustria.trim().toLowerCase();
-    return industriasDelPeriodo.filter((it) => {
-      if (nivelScianFiltro > 0 && it.nivel !== nivelScianFiltro) return false;
-      if (!q) return true;
-      return (
-        it.codigo_scian.toLowerCase().includes(q) ||
-        it.descripcion_scian.toLowerCase().includes(q)
-      );
-    });
+    const normalizar = (texto: string) =>
+      texto.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    const qNormalizada = normalizar(q);
+
+    return industriasDelPeriodo
+      .filter((it) => {
+        if (nivelScianFiltro > 0 && it.nivel !== nivelScianFiltro) return false;
+        if (!q) return true;
+        return (
+          it.codigo_scian.toLowerCase().includes(q) ||
+          normalizar(it.descripcion_scian).includes(qNormalizada)
+        );
+      })
+      .sort((a, b) => {
+        if (!q) return a.codigo_scian.localeCompare(b.codigo_scian);
+        const codigoA = a.codigo_scian.toLowerCase();
+        const codigoB = b.codigo_scian.toLowerCase();
+        const descripcionA = normalizar(a.descripcion_scian);
+        const descripcionB = normalizar(b.descripcion_scian);
+        const rangoA =
+          codigoA === q
+            ? 0
+            : codigoA.startsWith(q)
+              ? 1
+              : descripcionA.startsWith(qNormalizada)
+                ? 2
+                : 3;
+        const rangoB =
+          codigoB === q
+            ? 0
+            : codigoB.startsWith(q)
+              ? 1
+              : descripcionB.startsWith(qNormalizada)
+                ? 2
+                : 3;
+        return rangoA - rangoB || a.codigo_scian.localeCompare(b.codigo_scian);
+      });
   }, [industriasDelPeriodo, nivelScianFiltro, busquedaIndustria]);
+
+  const arbolIndustriasVisible = useMemo(() => {
+    const codigosVisibles = new Set(
+      industriasVisibles.map((industria) => industria.codigo_scian)
+    );
+    const filtrarNodo = (
+      nodo: NodoIndustriaAnalisis
+    ): NodoIndustriaVisible | null => {
+      const hijos = nodo.hijos
+        .map(filtrarNodo)
+        .filter((hijo): hijo is NodoIndustriaVisible => hijo !== null);
+      const seleccionable = codigosVisibles.has(nodo.industria.codigo_scian);
+
+      if (!seleccionable && hijos.length === 0) return null;
+      return { ...nodo, hijos, seleccionable };
+    };
+
+    return arbolIndustrias
+      .map(filtrarNodo)
+      .filter((nodo): nodo is NodoIndustriaVisible => nodo !== null);
+  }, [arbolIndustrias, industriasVisibles]);
+
+  const nodosIndustriasPorCodigo = useMemo(() => {
+    const nodos = new Map<string, NodoIndustriaAnalisis>();
+    const recorrer = (nodo: NodoIndustriaAnalisis) => {
+      nodos.set(nodo.industria.codigo_scian, nodo);
+      nodo.hijos.forEach(recorrer);
+    };
+    arbolIndustrias.forEach(recorrer);
+    return nodos;
+  }, [arbolIndustrias]);
+
+  const codigosIndustriasSeleccionadas = useMemo(
+    () => new Set(industriasSel),
+    [industriasSel]
+  );
+
+  const estadosSeleccionIndustrias = useMemo(() => {
+    const estados = new Map<string, { total: number; seleccionadas: number }>();
+    const contar = (nodo: NodoIndustriaAnalisis) => {
+      let total = 1;
+      let seleccionadas = codigosIndustriasSeleccionadas.has(
+        nodo.industria.codigo_scian
+      )
+        ? 1
+        : 0;
+
+      for (const hijo of nodo.hijos) {
+        const estadoHijo = contar(hijo);
+        total += estadoHijo.total;
+        seleccionadas += estadoHijo.seleccionadas;
+      }
+
+      estados.set(nodo.industria.codigo_scian, { total, seleccionadas });
+      return { total, seleccionadas };
+    };
+
+    arbolIndustrias.forEach(contar);
+    return estados;
+  }, [arbolIndustrias, codigosIndustriasSeleccionadas]);
 
   function handleCambiarPeriodo(nuevoPeriodo: number) {
     setPeriodoEconomico(nuevoPeriodo);
@@ -329,10 +492,29 @@ export default function AnalisisModule({
     );
   }
 
-  function toggleIndustria(cod: string) {
-    setIndustriasSel((prev) =>
-      prev.includes(cod) ? prev.filter((c) => c !== cod) : [...prev, cod]
-    );
+  function establecerSeleccionSubarbol(codigo: string, seleccionar: boolean) {
+    const nodo = nodosIndustriasPorCodigo.get(codigo);
+    const codigosSubarbol: string[] = [];
+    const recopilarCodigos = (actual: NodoIndustriaAnalisis) => {
+      codigosSubarbol.push(actual.industria.codigo_scian);
+      actual.hijos.forEach(recopilarCodigos);
+    };
+
+    if (nodo) {
+      recopilarCodigos(nodo);
+    } else {
+      codigosSubarbol.push(codigo);
+    }
+
+    setIndustriasSel((prev) => {
+      const seleccionadas = new Set(prev);
+      for (const cod of codigosSubarbol) {
+        if (seleccionar) seleccionadas.add(cod);
+        else seleccionadas.delete(cod);
+      }
+
+      return Array.from(seleccionadas).sort();
+    });
   }
 
   function agregarRegionesVisibles(modo: "TODAS" | "ESTATALES" | "MUNICIPALES") {
@@ -351,9 +533,103 @@ export default function AnalisisModule({
   function marcarIndustriasVisibles() {
     setIndustriasSel((prev) => {
       const set = new Set(prev);
-      for (const it of industriasVisibles) set.add(it.codigo_scian);
+      for (const industria of industriasVisibles) {
+        const nodo = nodosIndustriasPorCodigo.get(industria.codigo_scian);
+        if (!nodo) {
+          set.add(industria.codigo_scian);
+          continue;
+        }
+
+        const agregarSubarbol = (actual: NodoIndustriaAnalisis) => {
+          set.add(actual.industria.codigo_scian);
+          actual.hijos.forEach(agregarSubarbol);
+        };
+        agregarSubarbol(nodo);
+      }
       return Array.from(set).sort();
     });
+  }
+
+  function renderNodoIndustria(nodo: NodoIndustriaVisible): ReactNode {
+    const { industria, hijos, seleccionable } = nodo;
+    const estadoSeleccion = estadosSeleccionIndustrias.get(
+      industria.codigo_scian
+    );
+    const todasSeleccionadas =
+      estadoSeleccion !== undefined &&
+      estadoSeleccion.seleccionadas === estadoSeleccion.total;
+    const seleccionParcial =
+      estadoSeleccion !== undefined &&
+      estadoSeleccion.seleccionadas > 0 &&
+      !todasSeleccionadas;
+    const textoBusquedaActiva = busquedaIndustria.trim() !== "";
+    const detalleAbierto =
+      textoBusquedaActiva ||
+      nivelScianFiltro > 0 ||
+      industria.nivel <= 2;
+
+    return (
+      <div
+        key={industria.codigo_scian}
+        className="flex items-start gap-2 rounded px-2 py-1.5 text-xs hover:bg-slate-900/70"
+      >
+        {seleccionable ? (
+          <input
+            type="checkbox"
+            checked={todasSeleccionadas}
+            ref={(checkbox) => {
+              if (checkbox) checkbox.indeterminate = seleccionParcial;
+            }}
+            onChange={(e) =>
+              establecerSeleccionSubarbol(
+                industria.codigo_scian,
+                e.currentTarget.checked
+              )
+            }
+            aria-label={`Seleccionar ${industria.codigo_scian}: ${industria.descripcion_scian}`}
+            className="mt-0.5"
+          />
+        ) : (
+          <span className="mt-0.5 h-4 w-4 shrink-0" />
+        )}
+
+        <div className="min-w-0 flex-1">
+          {hijos.length > 0 ? (
+            <details open={detalleAbierto} className="scian-rama">
+              <summary className="flex min-w-0 cursor-pointer items-center gap-2 text-slate-200">
+                <span className="shrink-0 font-mono font-bold text-cyan-400">
+                  {industria.codigo_scian}
+                </span>
+                <span
+                  className="min-w-0 flex-1 truncate"
+                  title={industria.descripcion_scian}
+                >
+                  {industria.descripcion_scian}
+                </span>
+                <span className="scian-subactividad-count shrink-0 text-[10px] text-slate-500">
+                  {hijos.length} subactividad(es)
+                </span>
+              </summary>
+              <div className="ml-2 mt-1 border-l border-slate-700 pl-2">
+                {hijos.map(renderNodoIndustria)}
+              </div>
+            </details>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2 text-slate-300">
+              <span className="shrink-0 font-mono font-bold text-cyan-400">
+                {industria.codigo_scian}
+              </span>
+              <span
+                className="min-w-0 flex-1 truncate"
+                title={industria.descripcion_scian}
+              >
+                {industria.descripcion_scian}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
   }
 
   async function handleEjecutarAnalisis() {
@@ -558,13 +834,6 @@ export default function AnalisisModule({
             <h2 className="text-sm font-bold text-white">
               Análisis de Especialización Económica y Detección de Clústeres
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Sincronización demográfica <strong>CAGR</strong> + cálculo de{" "}
-              <strong className="text-emerald-400 font-mono">Ks (CULS)</strong>,{" "}
-              <strong className="text-cyan-400 font-mono">Ki (CULI)</strong> y{" "}
-              <strong className="text-amber-300 font-mono">Kc (CC)</strong> con
-              guardado en Banco (.scn) y exportación estilizada a Excel.
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -719,7 +988,7 @@ export default function AnalisisModule({
 
         {/* FILA 1: PARÁMETROS DEL MODELO */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-4 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
+          <div className="lg:col-span-6 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               Periodo Económico (SAIC)
             </div>
@@ -763,7 +1032,7 @@ export default function AnalisisModule({
             </label>
           </div>
 
-          <div className="lg:col-span-5 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
+          <div className="lg:col-span-6 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               Base Demográfica (PTE) y Referencia
             </div>
@@ -805,61 +1074,11 @@ export default function AnalisisModule({
             </div>
           </div>
 
-          <div className="lg:col-span-3 bg-[#0B0F17] border border-slate-800 rounded-lg p-3.5 space-y-2.5">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
-              Industria Padre (Ti / Ei)
-            </div>
-            <div className="space-y-1.5">
-              <label
-                className={`flex items-start gap-2 p-2 rounded border text-xs cursor-pointer ${
-                  modoPadreScian === "AUTO"
-                    ? "bg-emerald-950/30 border-emerald-500/50 text-white"
-                    : "bg-[#111726] border-slate-800 text-slate-400"
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="modoPadre"
-                  checked={modoPadreScian === "AUTO"}
-                  onChange={() => setModoPadreScian("AUTO")}
-                  className="mt-0.5"
-                />
-                <div>
-                  <div className="font-semibold">Padre SCIAN inmediato</div>
-                  <div className="text-[10px] text-slate-400 font-mono">
-                    Ej: 33993 → 3399
-                  </div>
-                </div>
-              </label>
-
-              <label
-                className={`flex items-start gap-2 p-2 rounded border text-xs cursor-pointer ${
-                  modoPadreScian === "SECTOR_31_33"
-                    ? "bg-emerald-950/30 border-emerald-500/50 text-white"
-                    : "bg-[#111726] border-slate-800 text-slate-400"
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="modoPadre"
-                  checked={modoPadreScian === "SECTOR_31_33"}
-                  onChange={() => setModoPadreScian("SECTOR_31_33")}
-                  className="mt-0.5"
-                />
-                <div>
-                  <div className="font-semibold">Sector 31-33 completo</div>
-                  <div className="text-[10px] text-slate-400 font-mono">
-                    Manufactura total
-                  </div>
-                </div>
-              </label>
-            </div>
-          </div>
         </div>
 
         {/* FILA 2: SELECTORES DE REGIONES E INDUSTRIAS */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-6 space-y-2.5">
+          <div className="lg:col-span-4 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
                 Estados / Municipios Participantes ({regionesSel.length} sel.)
@@ -985,85 +1204,134 @@ export default function AnalisisModule({
             </div>
           </div>
 
-          <div className="lg:col-span-6 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="lg:col-span-8 space-y-2.5">
+            <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
-                Industrias Objetivo SCIAN ({industriasSel.length} sel.)
+                Actividades económicas SCIAN ({industriasSel.length} sel.)
               </h3>
-              <div className="flex items-center gap-1">
-                {[0, 2, 3, 4, 5, 6].map((n) => (
+              <div className="h-7 w-36 shrink-0">
+                {industriasSel.length > 0 && (
                   <button
-                    key={n}
-                    onClick={() => setNivelScianFiltro(n)}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
-                      nivelScianFiltro === n
-                        ? "bg-emerald-600 text-white border-emerald-500"
-                        : "bg-[#0B0F17] text-slate-400 border-slate-800"
-                    }`}
+                    onClick={() => setIndustriasSel([])}
+                    className="h-full w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[10px] font-mono text-rose-300 hover:bg-slate-800"
                   >
-                    {n === 0 ? "Todos" : `${n}d`}
+                    Limpiar selección
                   </button>
-                ))}
+                )}
               </div>
             </div>
 
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={busquedaIndustria}
-                onChange={(e) => setBusquedaIndustria(e.target.value)}
-                placeholder="Buscar clave (ej. 33993, 334, 311)..."
-                className="flex-1 bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
-              />
-              <button
-                onClick={marcarIndustriasVisibles}
-                disabled={industriasVisibles.length === 0}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 disabled:opacity-40 text-[10px] font-mono text-emerald-300"
-              >
-                + Visibles ({industriasVisibles.length})
-              </button>
-              {industriasSel.length > 0 && (
-                <button
-                  onClick={() => setIndustriasSel([])}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 text-[10px] font-mono text-rose-300"
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-2">
+                <select
+                  value={nivelScianFiltro}
+                  onChange={(e) => setNivelScianFiltro(Number(e.target.value))}
+                  className="bg-[#0B0F17] border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white"
+                  aria-label="Filtrar actividades por nivel SCIAN"
                 >
-                  Limpiar
-                </button>
-              )}
-            </div>
+                  <option value={0}>Todos los niveles</option>
+                  {[2, 3, 4, 5, 6].map((nivel) => (
+                    <option key={nivel} value={nivel}>
+                      {nivel} dígitos
+                    </option>
+                  ))}
+                </select>
 
-            <div className="max-h-60 overflow-y-auto space-y-1 bg-[#0B0F17] p-2.5 rounded-lg border border-slate-800">
-              {industriasVisibles.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500 font-mono">
-                  No hay industrias descargadas para CE {periodoEconomico}.
+                <input
+                  type="search"
+                  value={busquedaIndustria}
+                  onChange={(e) => setBusquedaIndustria(e.target.value)}
+                  placeholder="Buscar por código o nombre de actividad..."
+                  className="min-w-[220px] flex-1 bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+                  aria-label="Buscar actividad económica por nombre o código"
+                />
+                {(busquedaIndustria.trim() !== "" || nivelScianFiltro > 0) && (
+                  <button
+                    onClick={marcarIndustriasVisibles}
+                    disabled={
+                      industriasVisibles.length === 0 ||
+                      industriasVisibles.every((it) => {
+                        const estado = estadosSeleccionIndustrias.get(
+                          it.codigo_scian
+                        );
+                        return estado
+                          ? estado.seleccionadas === estado.total
+                          : codigosIndustriasSeleccionadas.has(
+                              it.codigo_scian
+                            );
+                      })
+                    }
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-[10px] font-mono text-emerald-300 hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    Agregar coincidencias ({industriasVisibles.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
+                <div className="order-2 space-y-1 md:order-1 md:col-span-4">
+                  <h4 className="text-[11px] font-semibold text-slate-300">
+                    Actividades seleccionadas ({industriasSel.length})
+                  </h4>
+                  <div className="max-h-80 min-h-24 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-[#0B0F17] p-2">
+                    {industriasSeleccionadas.length === 0 ? (
+                      <p className="p-2 text-xs text-slate-500">
+                        Aún no hay actividades seleccionadas.
+                      </p>
+                    ) : (
+                      industriasSeleccionadas.map(({ codigo, descripcion }) => (
+                        <div
+                          key={codigo}
+                          className="flex min-w-0 items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/20 px-2 py-1.5 text-[10px] text-emerald-100"
+                        >
+                          <span className="shrink-0 font-mono font-bold text-cyan-300">
+                            {codigo}
+                          </span>
+                          <span
+                            className="min-w-0 flex-1 truncate"
+                            title={descripcion}
+                          >
+                            {descripcion ?? "Actividad guardada"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              establecerSeleccionSubarbol(codigo, false)
+                            }
+                            aria-label={`Quitar actividad ${codigo}`}
+                            className="shrink-0 text-rose-300 hover:text-rose-200"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </div>
-              ) : (
-                industriasVisibles.map((it) => {
-                  const sel = industriasSel.includes(it.codigo_scian);
-                  return (
-                    <label
-                      key={it.codigo_scian}
-                      className={`flex items-center gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer border ${
-                        sel
-                          ? "bg-emerald-950/30 border-emerald-500/40 text-white"
-                          : "border-transparent text-slate-300 hover:bg-slate-900"
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={sel}
-                        onChange={() => toggleIndustria(it.codigo_scian)}
-                      />
-                      <span className="font-mono text-[11px] font-bold text-cyan-400 shrink-0">
-                        {it.codigo_scian}
-                      </span>
-                      <span className="truncate" title={it.descripcion_scian}>
-                        {it.descripcion_scian}
-                      </span>
-                    </label>
-                  );
-                })
-              )}
+
+                <div className="order-1 space-y-1 md:order-2 md:col-span-8">
+                  <h4 className="text-[11px] font-semibold text-slate-300">
+                    Catálogo de actividades
+                  </h4>
+                  <div className="max-h-80 min-h-24 overflow-y-auto rounded-lg border border-slate-800 bg-[#0B0F17] p-2">
+                    {industriasDelPeriodo.length === 0 ? (
+                      <p className="p-4 text-center text-xs text-slate-500">
+                        No hay actividades disponibles para CE {periodoEconomico}.
+                      </p>
+                    ) : arbolIndustriasVisible.length === 0 ? (
+                      <p className="p-4 text-center text-xs text-slate-500">
+                        No se encontraron actividades con esos filtros.
+                      </p>
+                    ) : (
+                      arbolIndustriasVisible.map(renderNodoIndustria)
+                    )}
+                  </div>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Expande los niveles SCIAN para explorar las actividades y marcar
+                las que quieras incluir.
+              </p>
             </div>
           </div>
         </div>
@@ -1442,7 +1710,7 @@ export default function AnalisisModule({
                         </td>
                         <td className="p-2.5 text-center" title={r.observacion}>
                           {!r.datos_completos ? (
-                            <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            <span className="inline-block whitespace-nowrap px-2 py-0.5 rounded text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-500/30">
                               {r.es_confidencial ? "Art. 38" : "Incompleto"}
                             </span>
                           ) : r.es_cluster ? (
