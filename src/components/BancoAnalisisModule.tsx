@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { RegistroBancoAnalisis } from "../types";
+import { EntidadGeo, RegistroBancoAnalisis } from "../types";
 import { CheckCircleIcon, DownloadIcon, RefreshIcon } from "./Icons";
 
 interface Props {
+  entidades: EntidadGeo[];
   onEjecutarEstudio: (
     estudio: RegistroBancoAnalisis,
     advertencias: string[]
@@ -33,14 +34,21 @@ interface ResultadoPreparacionBanco {
 }
 
 const PERIODOS_SAIC = [2004, 2009, 2014, 2019, 2024];
+const AUTOR_SIN_REGISTRO = "sin autor";
 
 export default function BancoAnalisisModule({
+  entidades,
   onEjecutarEstudio,
   onGraficarEstudios,
 }: Props) {
   const [estudios, setEstudios] = useState<RegistroBancoAnalisis[]>([]);
   const [cargando, setCargando] = useState(false);
   const [busqueda, setBusqueda] = useState("");
+  const [areaGeograficaFiltro, setAreaGeograficaFiltro] = useState("");
+  const [autorFiltro, setAutorFiltro] = useState("");
+  const [periodoFiltro, setPeriodoFiltro] = useState("");
+  const [fechaDesde, setFechaDesde] = useState("");
+  const [fechaHasta, setFechaHasta] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [infoMsg, setInfoMsg] = useState("");
   const [ultimaExportacion, setUltimaExportacion] =
@@ -108,6 +116,41 @@ export default function BancoAnalisisModule({
     }
     return mapa;
   }, [estudios]);
+
+  const areasGeograficas = useMemo(
+    () =>
+      Array.from(
+        new Set(estudios.flatMap((estudio) => estudio.entidades_requeridas))
+      ).sort(),
+    [estudios]
+  );
+  const periodosDisponibles = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          estudios.map((estudio) => estudio.configuracion.periodo_economico)
+        )
+      ).sort((a, b) => b - a),
+    [estudios]
+  );
+  const nombresEstado = useMemo(
+    () =>
+      new Map(
+        entidades.map((entidad) => [entidad.cve_ent, entidad.nomgeo] as const)
+      ),
+    [entidades]
+  );
+  const autoresDisponibles = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          estudios
+            .map((estudio) => estudio.autor.trim())
+            .filter((autor) => autor.length > 0)
+        )
+      ).sort((a, b) => a.localeCompare(b, "es")),
+    [estudios]
+  );
 
   async function handleImportarArchivo(
     ev: React.ChangeEvent<HTMLInputElement>
@@ -271,14 +314,52 @@ export default function BancoAnalisisModule({
 
   const estudiosFiltrados = estudios.filter((e) => {
     const q = busqueda.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      e.nombre.toLowerCase().includes(q) ||
-      e.autor.toLowerCase().includes(q) ||
-      e.descripcion.toLowerCase().includes(q) ||
-      e.serie_id.toLowerCase().includes(q) ||
-      e.configuracion.codigos_scian.some((c) => c.toLowerCase().includes(q))
-    );
+    if (
+      q &&
+      !(
+        e.nombre.toLowerCase().includes(q) ||
+        e.autor.toLowerCase().includes(q) ||
+        e.descripcion.toLowerCase().includes(q) ||
+        e.serie_id.toLowerCase().includes(q) ||
+        e.configuracion.codigos_scian.some((c) => c.toLowerCase().includes(q))
+      )
+    ) {
+      return false;
+    }
+
+    if (
+      areaGeograficaFiltro &&
+      !e.entidades_requeridas.includes(areaGeograficaFiltro)
+    ) {
+      return false;
+    }
+    const autorBusqueda = autorFiltro.trim().toLowerCase();
+    if (autorBusqueda === AUTOR_SIN_REGISTRO) {
+      if (e.autor.trim().length > 0) return false;
+    } else if (
+      autorBusqueda &&
+      !e.autor.toLowerCase().includes(autorBusqueda)
+    ) {
+      return false;
+    }
+    if (
+      periodoFiltro &&
+      e.configuracion.periodo_economico !== Number(periodoFiltro)
+    ) {
+      return false;
+    }
+
+    const fechaCreacion = e.creado_en.slice(0, 10);
+    if (
+      (fechaDesde || fechaHasta) &&
+      !/^\d{4}-\d{2}-\d{2}$/.test(fechaCreacion)
+    ) {
+      return false;
+    }
+    if (fechaDesde && fechaCreacion < fechaDesde) return false;
+    if (fechaHasta && fechaCreacion > fechaHasta) return false;
+
+    return true;
   });
 
   return (
@@ -400,17 +481,117 @@ export default function BancoAnalisisModule({
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-3">
-          <input
-            type="text"
-            value={busqueda}
-            onChange={(e) => setBusqueda(e.target.value)}
-            placeholder="Buscar por nombre, autor, serie, descripción o clave SCIAN..."
-            className="flex-1 bg-[#0B0F17] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
-          />
-          <span className="text-xs font-mono text-slate-400 shrink-0">
-            {estudiosFiltrados.length} estudio(s)
-          </span>
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <input
+              type="text"
+              value={busqueda}
+              onChange={(e) => setBusqueda(e.target.value)}
+              placeholder="Buscar por nombre, autor, serie, descripción o SCIAN..."
+              aria-label="Buscar estudios por nombre, autor, descripción, serie o clave SCIAN"
+              className="h-9 min-w-[220px] max-w-xs flex-[1_1_260px] rounded-lg border border-slate-700 bg-[#0B0F17] px-3 text-xs text-white"
+            />
+
+            <select
+              value={areaGeograficaFiltro}
+              onChange={(e) => setAreaGeograficaFiltro(e.target.value)}
+              aria-label="Filtrar por estado incluido"
+              className="h-9 w-40 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 text-xs text-white"
+            >
+              <option value="">Todos los estados</option>
+              {areasGeograficas.map((area) => (
+                <option key={area} value={area}>
+                  {area === "00"
+                    ? "Nacional"
+                    : nombresEstado.get(area) ?? "Estado no disponible"}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="text"
+              value={autorFiltro}
+              onChange={(e) => setAutorFiltro(e.target.value)}
+              list="autores-estudios-banco"
+              placeholder="Autor..."
+              aria-label="Filtrar por autor"
+              className="h-9 w-48 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 text-xs text-white"
+            />
+            <datalist id="autores-estudios-banco">
+              {autoresDisponibles.map((autor) => (
+                <option key={autor} value={autor} />
+              ))}
+              {estudios.some((estudio) => !estudio.autor.trim()) && (
+                <option value="Sin autor" />
+              )}
+            </datalist>
+
+            <select
+              value={periodoFiltro}
+              onChange={(e) => setPeriodoFiltro(e.target.value)}
+              aria-label="Filtrar por periodo económico"
+              title="Filtrar por periodo económico"
+              className="h-9 w-28 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 text-xs text-white"
+            >
+              <option value="">Todos</option>
+              {periodosDisponibles.map((periodo) => (
+                <option key={periodo} value={periodo}>
+                  CE {periodo}
+                </option>
+              ))}
+            </select>
+
+            <label className="flex h-9 w-48 items-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5">
+              <span className="shrink-0 text-[11px] text-slate-400">Desde</span>
+              <input
+                type="date"
+                value={fechaDesde}
+                max={fechaHasta || undefined}
+                onChange={(e) => setFechaDesde(e.target.value)}
+                aria-label="Fecha de creación desde"
+                className="min-w-0 flex-1 bg-transparent text-[11px] text-white"
+              />
+            </label>
+
+            <label className="flex h-9 w-48 items-center gap-2 rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5">
+              <span className="shrink-0 text-[11px] text-slate-400">Hasta</span>
+              <input
+                type="date"
+                value={fechaHasta}
+                min={fechaDesde || undefined}
+                onChange={(e) => setFechaHasta(e.target.value)}
+                aria-label="Fecha de creación hasta"
+                className="min-w-0 flex-1 bg-transparent text-[11px] text-white"
+              />
+            </label>
+
+            {(busqueda ||
+              areaGeograficaFiltro ||
+              autorFiltro ||
+              periodoFiltro ||
+              fechaDesde ||
+              fechaHasta) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setBusqueda("");
+                  setAreaGeograficaFiltro("");
+                  setAutorFiltro("");
+                  setPeriodoFiltro("");
+                  setFechaDesde("");
+                  setFechaHasta("");
+                }}
+                className="h-9 rounded-lg border border-slate-700 px-2.5 text-[11px] text-cyan-300 hover:border-cyan-500/50 hover:text-cyan-200"
+              >
+                Limpiar
+              </button>
+            )}
+          </div>
+          <div className="flex justify-end">
+            <span className="text-xs font-mono text-slate-400">
+              {estudiosFiltrados.length} de {estudios.length} estudio(s)
+            </span>
+          </div>
         </div>
       </div>
 

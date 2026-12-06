@@ -26,6 +26,9 @@ export default function App() {
   const [vistaActiva, setVistaActiva] = useState<VistaMenu>("DESCARGAR");
   const [fuenteActiva, setFuenteActiva] = useState<"CPV" | "SAIC">("CPV");
   const [hudAbierto, setHudAbierto] = useState(false);
+  const [panelGuardarAnalisisAbierto, setPanelGuardarAnalisisAbierto] =
+    useState(false);
+  const [analisisRealizado, setAnalisisRealizado] = useState(false);
 
   const [entidades, setEntidades] = useState<EntidadGeo[]>([]);
   const [cveEntActiva, setCveEntActiva] = useState<string>("00");
@@ -43,6 +46,13 @@ export default function App() {
 
   const [solicitudGrafico, setSolicitudGrafico] =
     useState<SolicitudGraficoEstudio | null>(null);
+
+  useEffect(() => {
+    if (vistaActiva !== "ANALISIS") {
+      setPanelGuardarAnalisisAbierto(false);
+      setAnalisisRealizado(false);
+    }
+  }, [vistaActiva]);
 
   function handleGraficarDesdeBanco(estudioIds: number[]) {
     setSolicitudGrafico({
@@ -269,9 +279,7 @@ export default function App() {
                 {estadoHud.resumen_bd.registros_saic.toLocaleString()}
               </strong>
             </span>
-          </div>
 
-          <div className="flex items-center gap-2">
             <button
               onClick={handleSincronizarGeo}
               className="px-3 py-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs font-medium text-slate-200 flex items-center gap-1.5 transition"
@@ -288,6 +296,19 @@ export default function App() {
               <span>Monitor Colas ({estadoHud.tareas.length})</span>
             </button>
           </div>
+
+          {vistaActiva === "ANALISIS" && analisisRealizado && (
+            <button
+              onClick={() =>
+                setPanelGuardarAnalisisAbierto((abierto) => !abierto)
+              }
+              aria-expanded={panelGuardarAnalisisAbierto}
+              aria-controls="panel-guardar-analisis"
+              className="px-3 py-1.5 rounded-lg bg-cyan-600/20 border border-cyan-500/40 hover:bg-cyan-600/30 text-xs font-medium text-cyan-200 transition"
+            >
+              Guardar en Banco (.scn)
+            </button>
+          )}
         </header>
 
         <main className="min-h-0 flex-1 space-y-5 overflow-y-auto p-6">
@@ -472,9 +493,13 @@ export default function App() {
               estudioPendiente={estudioPendiente}
               onEstudioConsumido={() => setEstudioPendiente(null)}
               onAbrirBanco={() => setVistaActiva("BANCO")}
+              panelGuardarAbierto={panelGuardarAnalisisAbierto}
+              onPanelGuardarAbiertoChange={setPanelGuardarAnalisisAbierto}
+              onAnalisisRealizado={() => setAnalisisRealizado(true)}
             />
           ) : vistaActiva === "BANCO" ? (
             <BancoAnalisisModule
+              entidades={entidades}
               onEjecutarEstudio={handleEjecutarDesdeBanco}
               onGraficarEstudios={handleGraficarDesdeBanco}
             />
